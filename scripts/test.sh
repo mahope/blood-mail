@@ -18,6 +18,19 @@ if [ ${#packages[@]} = 0 ]; then
     if command -v python3 >/dev/null; then python3 scripts/letter-widths.py; else echo "note: without python3 the widths of the letters are not checked"; fi
     lint=(core safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk tray editor app phone)
 fi
+# `InMemory` in own/own.blood says that every file is this user's, so a program with it would check nothing. Any mention of it outside the tests
+# fails, whatever the package is called there. It is looked for each time, also when only some of the tests are run.
+only_in_tests() {
+    local list found code=0 files=()
+    list=$(find . \( -path ./build -o -path ./.git \) -prune -o ! -type d -name '*.blood' ! -name '*_tests.blood' -print) || { echo "failed: the code could not be searched for InMemory"; return 1; }
+    [ -n "$list" ] || return 0
+    mapfile -t files <<< "$list" || { echo "failed: the code could not be searched for InMemory"; return 1; }
+    found=$(grep -nHw InMemory "${files[@]}") || code=$?
+    [ "$code" -le 1 ] || { echo "failed: the code could not be searched for InMemory"; return 1; }
+    found=$(sed '/^\.\/own\/own\.blood:[0-9]*:pub layer InMemory: Guard/d' <<< "$found") || { echo "failed: the code could not be searched for InMemory"; return 1; }
+    [ -z "$found" ] || { printf 'failed: InMemory is only for tests\n%s\n' "$found"; return 1; }
+}
+only_in_tests || exit 1
 # A test that hangs is stopped after this. It is much longer than any test takes, because the machine can be busy.
 export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-300000}
 mkdir -p build/db

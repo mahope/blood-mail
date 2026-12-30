@@ -97,9 +97,9 @@ left out as far as there is room, and the document says how many they were.
 
 Deleting is moving to the trash folder of the account, over JMAP and IMAP and with labels, and nothing else. The program never deletes a
 message forever, not even for the owner: the server empties its own trash. A server without one gets the answer that it has none, and
-never a mark of deletion. An account that is read-only says so, and nothing is changed. Deleting a folder moves its messages to trash. Where
-folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. There labels can be made, renamed and removed now
-(`make-label`, `rename-label`, `remove-label`). Elsewhere folders cannot yet.
+never a mark of deletion. An account that is read-only says so, and nothing is changed. A folder with mail in it is not deleted before the owner has moved the mail.
+Where folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. Labels and folders can be made, renamed and removed
+(`make-label`, `rename-label`, `remove-label`), and a folder that is not a label only when it is empty.
 
 ## Agents
 
@@ -198,7 +198,8 @@ The program keeps itself up to date without a question, and never leaves its own
 | 3 | Gmail, Google Workspace | App password, or OAuth with the user's own client id | Both are there, and labels are folders ([ADR 12](docs/adr/0012-provider-sign-in.md), [ADR 13](docs/adr/0013-labels.md)). Not tried with a real account yet. A client id in "testing" signs out after 7 days |
 | 4 | Microsoft 365 | OAuth through Graph with the user's own client id | Work accounts often need an administrator's consent |
 
-A server that cannot speak TLS 1.3 is refused with an explanation.
+A server that cannot speak TLS 1.3 is refused with an explanation. One that only hangs up does not get the blame for its
+version: then the text says what else it can be.
 
 ## Design
 

@@ -1,0 +1,91 @@
+namespace store
+
+// After an account was removed the search index is made again in the other pair of tables, and the first pair goes. So each way to search has to ask
+// for the names of the tables. One that did not would fail here, because there is no table with the old name.
+
+/// A message with a file, or without one, and a subject of its own.
+priv fn harbour(id: str, from: str, to: str, words: str, file: bool) -> Vec<u8> {
+    let head: str = "From: $from\r\nTo: $to\r\nSubject: Harbour $id\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <$id@example.test>\r\n"
+    std.bytes.of_str(if file { "${head}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\n$words\r\n--x\r\nContent-Type: application/pdf; name=\"plan.pdf\"\r\n\r\nyyy\r\n--x--\r\n" } else { "$head\r\n$words\r\n" })
+}
+
+/// An account with three messages: one with two labels and a file, one with a label, and one that was sent.
+priv fn labelled_account(mut s: Store, name: str, own: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_account(name, "$name@example.com")?
+    let one: i64 = put_letter(mut s, a, "inbox", harbour("$name-1", "Bo <bo@example.test>", "$name@example.com", "The lantern at the harbour is lit.", true), NOW)?
+    let two: i64 = put_letter(mut s, a, "inbox", harbour("$name-2", "Eva <eva@example.test>", "$name@example.com", "Harbour lights.", false), NOW)?
+    let _ = put_letter(mut s, a, "sent", harbour("$name-3", "$name@example.com", "Kim <kim@example.test>", "Meet me at the harbour.", false), NOW)?
+    for (id, label) in [(one, "Travel"), (one, own.clone()), (two, "Travel")] { let _ = s.change([id], .Label { name: label.clone(), on: true }, "owner", "label", NOW)? }
+    let _ = s.change([two], .Flagged { on: true }, "owner", "mark", NOW)?
+    a
+}
+
+priv const SEARCHES: [str; 21] = [
+    "harbour", "\"harbour lights\"", "harb", "ha", "subject:harbour", "from:bo", "from:b", "to:kim", "lantern or lights", "harbour -lantern", "file:plan", "has:attachment",
+    "is:unread harbour", "is:starred", "in:inbox harbour", "label:travel", "-label:travel", "label:work", "label:travel ha", "harbour -label:travel", "label:travel has:attachment",
+]
+
+/// The lines that were found, as a list shows them. When `later` is so, who they went to is read afterwards, from the message or by itself.
+priv fn lines_of(mut s: Store, move list: Vec<ThreadRow>, later: bool) -> str needs { std.sys.Fs } fails { Error } {
+    if later && list.len() > 0 {
+        if (try core.parse(s.raw(list[0].newest.id)?)) is .Ok(m) { s.say_from(mut list, 0, m) }
+        s.say_rest(mut list)?
+    }
+    std.text.join(["${t.newest.id} to ${t.to} ${std.text.join(t.labels, "+")} ${t.unsaid}" for t in list], ", ")
+}
+
+/// What each way to search finds in these accounts.
+priv fn all_ways(mut s: Store, accounts: Vec<i64>) -> Vec<str> needs { std.sys.Fs } fails { Error, core.BadQuery } {
+    let out: Vec<str> = []
+    for typed in SEARCHES {
+        let q: core.Query = core.parse_query(typed)?
+        let ids: Vec<i64> = s.search_ids(q, accounts)?
+        out.push("$typed ${std.text.join(["$i" for i in ids], " ")} ${s.search(q, accounts, .None, 9)?.total} ${s.search_newest(q, accounts, .None, 9)?.len()} ${s.count_threads(q, accounts)?}")
+        for later in [false, true] {
+            out.push(lines_of(mut s, s.search_threads(q, accounts, .None, 9, later)?, later)?)
+            out.push(lines_of(mut s, s.search_threads(q, accounts, .Some(ids[0]), 9, later)?, later)?)
+            out.push(lines_of(mut s, s.best_threads(q, accounts, 9, NOW, later)?, later)?)
+        }
+        out.push(std.text.join(["${f.id} ${f.name}" for f in s.find_files(q, accounts, false, .None, 9)?], ", "))
+    }
+    out
+}
+
+test "each way to search finds the same before and after another account was removed, whatever the tables of the index are called then" {
+    provide { std.sys.MemFs } {
+        let (first, second, kept): (i64, i64, Vec<i64>) = (0, 0, [])
+        let was: Vec<str> = []
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            first = labelled_account(mut s, "alice", "Vzalmeere")?
+            second = labelled_account(mut s, "carol", "Kwomberlo")?
+            // One where a label is in the message, and one where labels are folders.
+            kept = [labelled_account(mut s, "doris", "Rowing")?, with_labels(mut s, ["I", "A", "W"])?.0]
+            was = all_ways(mut s, kept)?
+            assert labelled_found(mut s, "label:travel", kept)?.len() == 2 && labelled_found(mut s, "label:work", kept)?.len() == 1 && labelled_found(mut s, "-label:travel harbour", kept)?.len() == 1
+            assert labelled_found(mut s, "label:travel", [first, kept[0]])?.len() == 4 && on_disk("/mail.db", "Vzalmeere")?
+            s.remove_account(first)?
+            // The first tables are still in use, and then the new ones are made a little at a time.
+            while s.left_over() is .Index {
+                assert all_ways(mut s, kept)? == was
+                s.index_again(2)?
+            }
+            assert s.words() == "words_b" && s.marks() == "marks_b" && ints(mut s, "SELECT count(*) FROM sqlite_schema WHERE name IN ('words', 'marks')", [])? == [0]
+            assert all_ways(mut s, kept)? == was
+            s.clear_file()?
+        }
+        let s: Store = Store.open_checked("/mail.db")?
+        defer s.close()
+        assert s.words() == "words_b" && all_ways(mut s, kept)? == was
+        // Its labels went with it, and cannot be searched for in the name of anybody.
+        assert !on_disk("/mail.db", "Vzalmeere")? && !s.has_label(core.InFolder { name: "vzalmeere" }, [first, second, kept[0], kept[1]])? && labelled_found(mut s, "label:travel", [first])? == []
+        assert labelled_found(mut s, "label:travel", [first, kept[0]])?.len() == 2 && [t.name.clone() for t in s.tags([second, kept[0], kept[1]])?].view_of().all({ n => n != "Vzalmeere" })
+        for t in ["labels", "labelled", "placed"] { assert ints(mut s, "SELECT count(*) FROM $t", [])?[0] > 0 }
+        assert ints(mut s, "SELECT count(*) FROM labels WHERE account = ?", [num(first)])? == [0] && ints(mut s, "SELECT count(*) FROM labelled WHERE label NOT IN (SELECT id FROM labels)", [])? == [0]
+        // With the next one they get their first names back.
+        s.remove_account(second)?
+        clear_all(mut s)?
+        assert s.words() == "words" && s.marks() == "marks" && all_ways(mut s, kept)? == was && s.check()? == [] && !on_disk("/mail.db", "Kwomberlo")?
+    }
+}
