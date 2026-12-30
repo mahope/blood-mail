@@ -124,6 +124,9 @@ def ordinary():
     ]:
         how, text, took, most = r.read(sort, data)
         check(how == "read" and "Hull and mast, b" in text, f"{sort} is read in {took * 1000:.0f} ms, {most >> 20} MiB")
+    for f in sorted((ROOT / "extract/fixtures/locked").glob("*.pdf")):
+        how, text, took, most = r.read("pdf", f.read_bytes())
+        check(how == "locked" if f.name.startswith("needs") else "Locked against changes" in text, f"{f.name}: {how} in {took * 1000:.0f} ms, {most >> 20} MiB")
     check(r.close() == 0, "the process ends when nobody asks any more")
 
 
@@ -135,7 +138,20 @@ def hostile():
     begun = zlib.compressobj(9, wbits=-15)
     broken = begun.compress(b" " * 60_000_000) + begun.flush(zlib.Z_SYNC_FLUSH) + b"\xff" * 9
     again = b"3 0 obj << /Type /Page /Contents [" + b"5 0 R " * 100_000 + b"] >> endobj 5 0 obj << /Filter [%s] >> stream\n%s\nendstream endobj "
+    files = ROOT / "extract/fixtures/locked"
+
+    def locked(name, body, times):
+        """A locked file whose page is these bytes, many times. No list says where the objects are, so the others can stay."""
+        b = (files / name).read_bytes()
+        n = re.search(rb"/Contents (\d+) 0 R", b).group(1)
+        b = b.replace(b"/Contents " + n + b" 0 R", b"/Contents [" + (n + b" 0 R ") * times + b"]")
+        at = b.index(b"trailer")
+        return b[:at] + n + b" 0 obj << /Length %d >> stream\n" % len(body) + body + b"\nendstream endobj " + b[at:]
+
     for name, sort, data in [
+        ("a locked page of 50 MB, 1000 times (RC4)", "pdf", locked("rc4-128.pdf", b"x" * 50_000_000, 1000)),
+        ("a locked page of 50 MB, 1000 times (AES)", "pdf", locked("aes-128.pdf", b"x" * 50_000_000, 1000)),
+        ("an empty locked page, 100,000 times", "pdf", locked("aes-256-r5.pdf", b"x" * 32, 100_000)),
         ("a page of 200 MB in 200 KB", "pdf", pdf(b"", b"5 0 obj << /Filter /FlateDecode >> stream\n" + space + b"\nendstream endobj ")),
         ("a broken page, 100,000 times", "pdf", pdf(b"", again % (b"/FlateDecode", b"\x78\x9c" + broken))),
         ("a page that is nothing in the end, 100,000 times", "pdf", pdf(b"", again % (b"/FlateDecode /ASCIIHexDecode", space))),
