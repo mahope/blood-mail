@@ -124,7 +124,7 @@ def main():
         # An account goes, and so do its words on the disk.
         b.add("bowsprit", account="away")
         ok("a word of another account", until(lambda: b.found("bowsprit") == 1))
-        number = next(str(a["id"]) for a in json.loads(b.run("accounts", "--json").stdout)["accounts"] if a["name"] == "away")
+        number = next(str(a["account"]) for a in json.loads(b.run("accounts", "--json").stdout)["accounts"] if a["name"] == "away")
         r = b.run("account", "remove", number)
         ok("the account is removed", r.returncode == 0, r.stderr)
         ok("and nothing of it is found", b.found("bowsprit") == 0)
