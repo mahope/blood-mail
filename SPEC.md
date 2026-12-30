@@ -314,7 +314,7 @@ Each phase ends with something the owner can use.
 8. **Android** ([decision](docs/adr/0022-android.md)). The app runs in an emulator. It fetches in the background and tells of new mail. It
    follows the text size of the system ([decision](docs/adr/0025-size.md)). Left: a real phone.
 9. **A server that keeps the accounts the same on all devices** ([proposal](docs/adr/0020-devices.md)). It has accounts, signatures and settings, encrypted, and never
-   mail. You can run it yourself, and nothing needs it.
+   mail. You can run it yourself, and nothing needs it. The server, the daemon and the command line are [built](docs/adr/0027-devices-client.md). Left: the window, the phone, and using it outside tests.
 
 Our own review of TLS had to be finished before phase 3, and is. Each new version of Blood needs a look at what changed there.
 

@@ -1,8 +1,8 @@
 # 20. One account for all your devices, and a server that has what makes them alike but cannot read it
 
 Date: 2026-12-25, changed 2026-12-26. Status: accepted, apart from what is last here. The first two steps of the order below are written, as the packages
-`share` and `hub`, and nothing uses them yet. **The server is not to be used yet**: it has not been run outside tests, no client is here, and what the two say to each other,
-and the formats of `share`, can change before one is. It is in no release. The daemon's part and the window's are not built.
+`share` and `hub`. The daemon and the command line use them as [ADR 27](0027-devices-client.md) says, which goes before this text where they differ. **The server is not to be used yet**: it has
+not been run outside tests, and what the two say to each other, and the formats of `share`, can change before it is. It is in no release. The window's part is not built.
 
 ## Context
 
@@ -38,7 +38,7 @@ again. A phone keeps the last months, and asks the mail server for what is older
 
 | What | How |
 |---|---|
-| Accounts: name, address, servers, read-only or not | Encrypted on the device |
+| Accounts: name, address, servers | Encrypted on the device |
 | Signatures, names, settings | Encrypted on the device |
 | Passwords, app passwords, tokens and all else that one signs in with | **Not at all, until the owner turns it on for that one account.** Then encrypted on the device, as a piece of its own. Never in the log or in an error |
 | A message that leaves later, if the owner lets other devices send it | Encrypted on the device, and gone when it has left or was taken back |
@@ -288,9 +288,8 @@ Not there yet: a new password or a new name for the server without a new key, a 
 The window, the command line and the phone all have the daemon in them, and only the daemon speaks to the server: JSON over HTTPS, with a version in it, through `net` as
 all else. A server that is newer or older says so, and nothing is changed until both can.
 
-Each step is an action in the catalog, so it has a check, a line in the log and an answer in JSON, and works on a computer without a screen. An agent can do each of them when
-the owner has given it that. As with adding an account, no agent has it from the start, and none can give it to itself. The password
-and the code come from a pipe or a file that only the owner can read. They are never an argument, in an answer to an agent, or in the log.
+Each step is an action in the catalog, so it has a check, a line in the log and an answer in JSON, and works on a computer without a screen. An agent can see how it goes, and can do none of them: they are the owner's. The password
+and the code come from the terminal or a pipe. They are never an argument, in an answer to an agent, or in the log.
 
 **What the daemon has to see to**, because `share` cannot:
 
