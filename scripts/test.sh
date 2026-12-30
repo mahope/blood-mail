@@ -12,7 +12,7 @@ if [ "${1:-}" = -k ]; then filter=(-k "$2"); shift 2; fi
 packages=("$@")
 lint=(); checks=()
 if [ ${#packages[@]} = 0 ]; then
-    packages=(core safe extract aside compose imap smtp store actions net jmap oauth sync own vault share hub devices update place keep daemon mcp terminal look desk editor app)
+    packages=(core safe extract aside compose imap smtp store actions net jmap oauth sync own vault share hub devices update place program keep daemon mcp terminal look desk editor app)
     checks=(check lint)
     # The app divides addresses by how wide the letters of its fonts are. A second, and it needs nothing but the fonts.
     if command -v python3 >/dev/null; then python3 scripts/letter-widths.py; else echo "note: without python3 the widths of the letters are not checked"; fi

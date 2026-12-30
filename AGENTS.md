@@ -74,7 +74,7 @@ tests both in a few seconds, without building anything.
 | `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program. `join.blood` tries and adds an account, for the command line and the window | all of the above |
 | `mcp` | The Model Context Protocol without a connection: lines in, what to ask the daemon, lines out. The tools for the catalog's actions | `core`, `actions` |
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
-| `program` | The name of the program and where its store is | `own`, the environment, files |
+| `program` | The name of the program and where its store is, also when it came from Microsoft Store | `own`, the environment, files |
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
 | `desk` | HTML on the clipboard, and files that are dragged out of the window. In C; only Windows does all of it | the system |
 | `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
@@ -168,6 +168,8 @@ tests both in a few seconds, without building anything.
 - What cannot be read now is not damaged. Only what is not what was signed is, and only a version that failed is bad.
 - The keys in `update/keys.blood` are for tests. Those of our releases are in `update/release.keys` and are put in a copy when a release is built. No secret key is ever in the repository or on GitHub.
 - The program's name is in `program/program.blood` and nowhere else in the code.
+- From Microsoft Store the program never changes itself, and never opens the store of an ordinary installation. `own.package` says where it came from, and what others write in the registry
+  stands in `packaging/msix/AppxManifest.xml` ([ADR 35](docs/adr/0035-installing.md)). `.github/workflows/try-msix.yml` installs it and uses it.
 - An address loses its middle, never its start or its end, and `…` stands where something is left out. No domain may look like another whole one.
   Draw it with `app/address.blood`. After a change of font, run `scripts/letter-widths.py --print`.
 - No code from GPL or AGPL projects, not even as a model.
