@@ -3,6 +3,7 @@
 
 Usage: scripts/measure-large.py BENCH MAIL [MESSAGES [EARLIER]]. BENCH is `blood build bench --release` and MAIL is `blood build cli --release`. 33000 messages
 are some gigabytes and take most of an hour. Nothing else should be running. It uses invented mail, in a folder that it takes away again.
+MEASURE_INDEX is an index of the same messages to begin with, and MEASURE_KEEP where the one that was made is left.
 EARLIER is the program as it was before a change: it is asked the same with the same index, and what it finds is compared.
 """
 import os
@@ -66,6 +67,11 @@ def main():
                 if os.path.exists(ready + end):
                     shutil.copyfile(ready + end, store + ".search" + end)
         found = asked(MAIL, store, env, home)
+        keep = os.environ.get("MEASURE_KEEP")
+        if keep:
+            for end in ("", "-wal"):
+                if os.path.exists(store + ".search" + end):
+                    shutil.copyfile(store + ".search" + end, keep + end)
         if EARLIER:
             print("the program before the change, with the same index", flush=True)
             same = asked(EARLIER, store, env, home) == found
