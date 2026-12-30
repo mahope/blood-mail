@@ -173,6 +173,11 @@ class Computer(Home):
         # Many of these would fill the disk.
         for p in self.store.parent.glob("mail.db.of-format-*"): p.unlink()
 
+    def no_index(self, what):
+        """The version does not make the second index yet, so none of its files may be beside the store."""
+        there = [e for e in ("", "-wal", "-shm") if self.store.with_name("mail.db.search" + e).exists()]
+        ok(f"{what}: there is no second index beside the store", not there, there)
+
     def drafts(self, path=None): return self.number("SELECT count(*) FROM drafts WHERE gone = 0", path)
     def draft(self, name, which): self.mail("write", "--account", "1", "--subject", name, "--body", "x", exe=self.exe)
 
@@ -639,6 +644,7 @@ def tray():
     ok("the one from before opens", code == 0 and line(out, "version") == VERSION, out)
     code, out = h.do("close", change=[ALONE])
     ok("and closes", code == 0 and ours() == 0, out)
+    h.no_index("at the end")
 
 
 def drawers():
@@ -709,8 +715,14 @@ def page():
         h.is_well("forward", which)
         both(which)
         one_left(which)
+        h.no_index(f"{which}, opened and closed four times")
         code, out = h.do("back", "anyway")
         ok("back", code == 0 and h.stands() == "old", out)
+        code, out = h.do("open")
+        ok("the one from before opens again", code == 0 and line(out, "version") == HERE_IS, out)
+        code, out = h.do("close", change=[ALONE])
+        ok("and closes", code == 0 and ours() == 0, out)
+        h.no_index("after the way back")
 
 
 def level():
@@ -753,6 +765,7 @@ def level():
     code, out = h.go(show=True, **more)
     ok("it is put in place", code == 0 and f"with format {F1}" in out and "and it is whole: yes" in out, out)
     h.is_well("forward", "tray")
+    h.no_index("right after the change")
     code, out = h.go(**more)
     ok("it is not done twice", code == 2 and "in place already" in out, out)
     code, out = h.do("undo")
@@ -762,6 +775,8 @@ def level():
     ok("in place again", code == 0, out)
     code, out = h.do("open")
     ok("it opens", code == 0 and line(out, "version") == ABOUT["tray"]["version"], out)
+    time.sleep(60)
+    h.no_index("open for more than a minute")
     had = h.drafts()
     code, out = h.do("close", change=[ALONE])
     ok("it closes", code == 0, out)
@@ -780,6 +795,15 @@ def level():
     code, out = h.do("open")
     ok("the one from before opens with the draft", code == 0 and h.drafts() == had + 1 and line(out, "version") == HERE_IS, out)
     h.do("close", change=[ALONE])
+    h.no_index("after the way back")
+    global red
+    was, seen = red, h.store.with_name("mail.db.search-wal")
+    seen.write_bytes(b"")
+    h.no_index("MISTAKE: one is there")
+    found, red = red > was, was
+    seen.unlink()
+    print(f"{'SEEN ' if found else 'RED  '} an index beside the store", flush=True)
+    red += not found
 
     title("used after a cut")
     h.fresh()
