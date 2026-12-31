@@ -1,0 +1,323 @@
+namespace store
+
+// The recipients that a message shows, for a search by somebody else than the owner. The index has all recipients of a message together, so what
+// the owner wrote is read once, and what is beside its fields is remembered. See `core.Query.all`.
+//
+// It is read newest first, whatever is searched for. What is not read yet is left out of every search that looks at recipients, and the answer
+// says that there is more. The daemon reads ahead, so that is only so for a moment after it starts.
+
+/// So many messages are read before one search, and no more bytes than this. Nobody else gets an answer meanwhile.
+priv const HEADS_AT_A_TIME: u64 = 200
+priv const BYTES_AT_A_TIME: i64 = 16_000_000
+/// So many bytes are remembered, and each message counts as at least this. The oldest give way when there are more.
+priv const ROOM: u64 = 32_000_000
+priv const LEAST_ROOM: u64 = 64
+
+/// What is remembered of a message: what it takes, its account, who it is from in small letters, and whether the owner wrote it, because only then
+/// it was read. Then also the recipients that it shows, a line for the address and one for the name, and whether it has others. The number of one
+/// that is gone can be given to another, so it is forgotten with the message.
+struct Head { room: u64, account: i64, from: str, read: bool, shown: str, more: bool }
+
+/// `to` has the recipients that a message shows, and `starts` the starts of all words that it shows, as `marks_of` gives them. Both only for what
+/// the owner wrote that has more. What is not in them shows nothing.
+/// `all` is what there is to read, newest first, as long as `fresh`. `unread` is what was not read before this search, and `mine` what the owner
+/// wrote that has more. `most` is what can be remembered.
+/// `sent` is what is in the sent mail. `people` has the newest of those that shows each recipient, and a name, by the account and the address, and
+/// `called` what others call themselves. Both are only right when `counted`.
+struct Heads { known: Map<i64, Head> = Map.new(), to: Map<i64, str> = Map.new(), starts: Map<i64, str> = Map.new(), fresh: bool = false, all: Vec<i64> = [], placed: Set<i64> = Set.new(), addresses: Vec<str> = [], unread: Vec<i64> = [], mine: Set<i64> = Set.new(), most: u64 = ROOM, sent: Set<i64> = Set.new(), people: Map<str, (i64, str)> = Map.new(), called: Map<str, (str, bool)> = Map.new(), counted: bool = false }
+
+/// Before each search by somebody else than the owner.
+pub fn Store.begin_heads(mut s: Store) needs { std.sys.Fs } fails { Error } { s.read_heads(HEADS_AT_A_TIME)? }
+
+/// Reads some more of them, for the searches that come. Gives whether it is of use to go on.
+pub fn Store.read_ahead(mut s: Store, most: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let before: u64 = s.heads.known.len()
+    s.read_heads(most)?
+    s.heads.unread.len() > 0 && s.heads.known.len() > before
+}
+
+/// How many were not read before the last search.
+pub fn Store.heads_left(s: Store) -> u64 { s.heads.unread.len() }
+
+/// As when the program starts: nothing is known of any message. For a measurement.
+pub fn Store.reads_afresh(mut s: Store) { s.forget_heads() }
+
+/// Forgets it all, because the numbers of messages that are gone can be given to others.
+fn Store.forget_heads(mut s: Store) { s.heads = Heads {} }
+
+/// Forgets one that is gone.
+fn Store.forget_head(mut s: Store, id: i64) {
+    let _ = s.heads.known.remove(id)
+    let _ = s.heads.to.remove(id)
+    let _ = s.heads.starts.remove(id)
+    s.heads.fresh = false
+    s.heads.counted = false
+}
+
+/// Whether a statement can change which messages the owner wrote. Then they are looked for again before the next search.
+fn changes_heads(sql: str) -> bool {
+    for t in ["INTO messages", "FROM messages", "placed", "folders", "accounts", "identities", "senders"] { if sql.contains(t) { return true } }
+    false
+}
+
+/// The addresses that the owner writes from, in small letters.
+priv fn own_addresses(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for sql in ["SELECT address FROM accounts", "SELECT address FROM identities", "SELECT address FROM senders"] {
+        let r: bsqlite.RowSet = rows(mut s, sql, [])?
+        for i in 0..r.len() {
+            let a: str = text(r, i, 0).trim().lower()
+            if a.len() > 0 && !out.contains(a) { out.push(a) }
+        }
+    }
+    out
+}
+
+/// Finds what the owner wrote, wherever it is now, and what is where the owner's own mail is.
+priv fn Store.find_heads(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    let addresses: Vec<str> = own_addresses(mut s)?
+    let all: Vec<i64> = []
+    for f in own_folders(mut s)? { all = in_either(all, ints(mut s, "SELECT message FROM placed WHERE folder = ? ORDER BY message DESC", [num(f)])?) }
+    let placed: Set<i64> = Set.new()
+    for id in all { let _ = placed.insert(id) }
+    // "me+shop@example.com" is the owner too, so what is before the "+" and the place are looked for apart. Those from others with the same words
+    // are among them, and are left when it is seen who they are from.
+    for a in addresses {
+        let at: u64 = a.find("@") ?? a.len()
+        let name: u64 = std.num.min(a.find("+") ?? at, at)
+        let terms: Vec<core.Term> = []
+        for part in [a[0..name].clone(), a[at..].clone()] {
+            let words: Vec<str> = core.words_of(part)
+            if words.len() > 0 { terms.push(core.Term { field: .From, words, prefix: false }) }
+        }
+        if terms.len() > 0 { all = in_either(all, ids_of(mut s, terms, 0, std.i64.MAX)?) }
+    }
+    s.heads.sent = Set.new()
+    for id in ints(mut s, "SELECT p.message FROM placed p JOIN folders f ON f.id = p.folder WHERE f.role = 'sent'", [])? { let _ = s.heads.sent.insert(id) }
+    s.heads.all = all
+    s.heads.placed = placed
+    s.heads.addresses = addresses
+    s.heads.fresh = true
+}
+
+priv fn Store.wrote_itself(s: Store, id: i64, from: str) -> bool { s.heads.placed.contains(id) || s.heads.addresses.view_of().any({ a => core.same_person(from, a) }) }
+
+/// Reads the newest that were not read yet, at most so many.
+fn Store.read_heads(mut s: Store, most: u64) needs { std.sys.Fs } fails { Error } {
+    if s.heads.fresh && s.heads.unread.len() == 0 { return }
+    if !s.heads.fresh { s.find_heads()? }
+    let (left, bytes): (u64, i64) = (most, BYTES_AT_A_TIME)
+    let unread: Vec<i64> = []
+    let mine: Set<i64> = Set.new()
+    let room: u64 = 0
+    s.heads.counted = false
+    for id in s.heads.all.clone() {
+        // The first one is read however large it is, or it would never be. After one that waits, all that are not known wait.
+        // One that was not the owner's can be that now.
+        let done: bool = if s.heads.known.get_cloned(id) is .Some(k) { k.read || !s.wrote_itself(id, k.from) } else { false }
+        if !done && left > 0 && unread.len() == 0 && room < s.heads.most {
+            let r: bsqlite.RowSet = rows(mut s, "SELECT size, address, account FROM messages WHERE id = ?", [num(id)])?
+            let size: i64 = int(r, 0, 0)
+            if size <= bytes || left == most {
+                left -= 1
+                bytes -= size
+                s.read_head(id, int(r, 0, 2), text(r, 0, 1).trim().lower())
+                done = true
+            }
+        }
+        if !done {
+            unread.push(id)
+            continue
+        }
+        let .Some(h) = s.heads.known.get_cloned(id) else {
+            unread.push(id)
+            continue
+        }
+        room += h.room
+        if room > s.heads.most {
+            s.drop_head(id)
+            unread.push(id)
+        } else if h.more && s.wrote_itself(id, h.from) { let _ = mine.insert(id) }
+    }
+    s.heads.unread = unread
+    s.heads.mine = mine
+}
+
+/// Forgets one that there is no room for. It is still there to be read.
+priv fn Store.drop_head(mut s: Store, id: i64) {
+    let _ = s.heads.known.remove(id)
+    let _ = s.heads.to.remove(id)
+    let _ = s.heads.starts.remove(id)
+}
+
+/// Remembers what there is to know about one message. One that cannot be read shows nothing.
+priv fn Store.read_head(mut s: Store, id: i64, account: i64, from: str) needs { std.sys.Fs } {
+    if !s.wrote_itself(id, from) {
+        let _ = s.heads.known.insert(id, Head { room: LEAST_ROOM + from.len(), account, from: from.clone(), read: false, shown: "", more: false })
+        return
+    }
+    let raw: Option<Vec<u8>> = try s.raw(id)
+    let parsed: Option<core.Message> = if raw is .Some(b) { try core.parse(b) } else { .None }
+    let shown: str = ""
+    if parsed is .Some(m) {
+        for list in [m.to.clone(), m.cc.clone()] { for a in list { if core.is_one_address(a.addr) { shown.push("${a.addr.lower()}\n${name_of(a).replace("\n", " ")}\n") } } }
+    }
+    let head: Head = Head { room: LEAST_ROOM + from.len() + shown.len(), account, from: from.clone(), read: true, shown, more: if parsed is .Some(m) { m.bcc.len() > 0 } else { true } }
+    if head.more && raw is .Some(b) && parsed is .Some(m) {
+        let x: Searched = Searched { subject: core.compose(m.subject), sender: core.compose(people(m.from)), recipients: core.compose("${people(m.to)} ${people(m.cc)}"), body: m.digest(b).search.clone() }
+        let starts: str = "${marks_of(0, false, x)} "
+        head.room += x.recipients.len() + starts.len()
+        let _ = s.heads.to.insert(id, x.recipients.clone())
+        let _ = s.heads.starts.insert(id, starts)
+    }
+    let _ = s.heads.known.insert(id, head)
+}
+
+/// Whether the words follow each other in the text.
+priv fn has_phrase(text: str, t: core.Term) -> bool {
+    let all: Vec<str> = core.words_of(text)
+    let n: u64 = t.words.len()
+    if n == 0 || all.len() < n { return false }
+    for at in 0..all.len() - n + 1 {
+        let same: bool = true
+        for i in 0..n { if !(all[at + i] == t.words[i] || t.prefix && i + 1 == n && all[at + i].starts_with(t.words[i])) { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+/// Whether a search looks at recipients, for somebody who finds by those that are shown.
+priv fn looks_at_them(q: core.Query) -> bool { !q.all && q.terms.view_of().any({ t => t.field is .Any | .To }) }
+
+/// Takes away what was not read yet. Nobody knows whether it fits, whatever was asked about it.
+fn Store.without_unread(mut s: Store, q: core.Query, mut ids: Vec<i64>) { if looks_at_them(q) { remove_all(mut ids, s.heads.unread) } }
+
+/// Whether some of the mail in these accounts was not read yet, for a search that looks at recipients.
+fn Store.has_unread(mut s: Store, q: core.Query, accounts: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
+    if !looks_at_them(q) { return false }
+    for id in s.heads.unread.clone() { if accounts.contains(int(rows(mut s, "SELECT account FROM messages WHERE id = ?", [num(id)])?, 0, 0)) { return true } }
+    false
+}
+
+/// The messages in `from..to` that have these words in something else than the recipients.
+priv fn Store.elsewhere(mut s: Store, t: core.Term, from: i64, to: i64) -> Set<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Set<i64> = Set.new()
+    // The index says it of the other columns, also of what the second one has.
+    for f in [core.Field.Subject, .From, .File] {
+        let one: core.Term = core.Term { field: f, ..t.clone() }
+        for id in in_either(ids_of(mut s, [one.clone()], from, to)?, s.deep_ids([one], from, to)) { let _ = out.insert(id) }
+    }
+    out
+}
+
+/// The messages in `from..to` with this term, which does not end in a short word. By the recipients that they show when not `all`.
+fn Store.with_words(mut s: Store, t: core.Term, from: i64, to: i64, all: bool) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = in_either(ids_of(mut s, [t.clone()], from, to)?, s.deep_ids([t.clone()], from, to))
+    if all || !(t.field is .Any | .To) { return ids }
+    let gone: Vec<i64> = []
+    // Looked up once, and only when some message needs it.
+    let others: Option<Set<i64>> = .None
+    for id in ids {
+        if !s.heads.mine.contains(id) { continue }
+        if s.heads.to.get_cloned(id) is .Some(to_all) && has_phrase(to_all, t) { continue }
+        if t.field is .Any {
+            if others is .None { others = .Some(s.elsewhere(t, from, to)?) }
+            if others is .Some(o) && o.contains(id) { continue }
+        }
+        gone.push(id)
+    }
+    remove_all(mut ids, gone)
+    ids
+}
+
+/// The messages in `from..to` that have a word with this start, of one or two letters, in the same way.
+fn Store.with_start(mut s: Store, field: core.Field, start: str, from: i64, to: i64, all: bool) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let mark: str = start_mark(field, start)
+    let ids: Vec<i64> = marked(mut s, mark, from, to)?
+    if all || !(field is .Any | .To) { return ids }
+    let gone: Vec<i64> = []
+    for id in ids { if s.heads.mine.contains(id) && !(s.heads.starts.get_cloned(id) is .Some(x) && x.contains(" $mark ")) { gone.push(id) } }
+    remove_all(mut ids, gone)
+    ids
+}
+
+/// Finds the newest sent message that shows each recipient, and the newest name that they have in one. All of it is there already, so this only
+/// goes through it once, when something is different.
+priv fn Store.count_shown(mut s: Store) {
+    if s.heads.counted { return }
+    let people: Map<str, (i64, str)> = Map.new()
+    for id in s.heads.all.clone() {
+        if !s.heads.sent.contains(id) { continue }
+        let .Some(h) = s.heads.known.get_cloned(id) else { continue }
+        // An address, and then the name.
+        let lines: Vec<str> = [l.clone() for l in h.shown.split("\n")]
+        for i in 0..lines.len() / 2 {
+            let key: str = "${h.account} ${lines[2 * i]}"
+            match people.get_cloned(key) {
+                .None => { let _ = people.insert(key, (id, lines[2 * i + 1].clone())) }
+                .Some((newest, name)) => { if name.len() == 0 && lines[2 * i + 1].len() > 0 { let _ = people.insert(key, (newest, lines[2 * i + 1].clone())) } }
+            }
+        }
+    }
+    s.heads.people = people
+    s.heads.called = Map.new()
+    s.heads.counted = true
+}
+
+/// The newest sent message in these accounts that shows this address among its recipients, and the newest name that they have in one.
+fn Store.newest_to(mut s: Store, address: str, accounts: Vec<i64>) -> Option<(i64, str)> {
+    s.count_shown()
+    let out: Option<(i64, str)> = .None
+    for a in accounts {
+        let .Some((id, name)) = s.heads.people.get_cloned("$a $address") else { continue }
+        if !(out is .Some((other, _)) && other >= id) { out = .Some((id, name)) }
+    }
+    out
+}
+
+/// A person of this account as the messages show it: when the owner last wrote to them where that is shown, and the name from there, or their own.
+/// Nothing when no message shows them.
+fn Store.as_shown(mut s: Store, p: Person, account: i64) -> Option<Person> needs { std.sys.Fs } fails { Error } {
+    if p.wrote == 0 { return .Some(p.clone()) }
+    let found: Option<(i64, str)> = s.newest_to(p.address, [account])
+    if found is .Some((id, name)) && name.len() > 0 { return .Some(Person { name: name.clone(), wrote: id / SLOT, ..p.clone() }) }
+    let key: str = "$account ${p.address}"
+    if s.heads.called.get_cloned(key) is .None {
+        let own: (str, bool) = s.calls_itself(p, account)?
+        let _ = s.heads.called.insert(key.clone(), own)
+    }
+    let (name, heard): (str, bool) = s.heads.called.get_cloned(key) ?? ("", false)
+    if found is .Some((id, _)) { return .Some(Person { name, wrote: id / SLOT, ..p.clone() }) }
+    if heard { .Some(Person { name, wrote: 0, ..p.clone() }) } else { .None }
+}
+
+/// So many messages from somebody are looked at for a name.
+priv const LOOKED_AT_FOR_NAME: u64 = 20
+
+/// What somebody calls themselves in the newest message that has a name, and whether they have written at all: junk does not count.
+priv fn Store.calls_itself(mut s: Store, p: Person, account: i64) -> (str, bool) needs { std.sys.Fs } fails { Error } {
+    if p.got <= 0 { return ("", false) }
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, address, sender FROM messages WHERE account = ? AND id >= ? AND id < ?", [num(account), num(p.got * SLOT), num((p.got + 1) * SLOT)])?
+    for i in 0..r.len() {
+        if text(r, i, 1).lower() != p.address { continue }
+        if s.is_junk(int(r, i, 0))? { return ("", false) }
+        let name: str = name_of(core.Address { name: text(r, i, 2), addr: p.address.clone() })
+        if name.len() > 0 { return (name, true) }
+    }
+    let words: Vec<str> = core.words_of(p.address)
+    if words.len() == 0 { return ("", true) }
+    let looked: u64 = 0
+    for id in ids_of(mut s, [core.Term { field: .From, words, prefix: false }], 0, (p.got + 1) * SLOT)? {
+        looked += 1
+        if looked > LOOKED_AT_FOR_NAME { break }
+        let m: Row = s.message(id)?
+        if m.account != account || m.address.lower() != p.address || s.is_junk(id)? { continue }
+        let name: str = name_of(core.Address { name: m.sender, addr: p.address.clone() })
+        if name.len() > 0 { return (name, true) }
+    }
+    ("", true)
+}
+
+priv fn Store.is_junk(mut s: Store, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT p.message FROM placed p JOIN folders f ON f.id = p.folder WHERE p.message = ? AND f.role = 'junk' LIMIT 1", [num(id)])?.len() > 0
+}

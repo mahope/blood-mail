@@ -843,3 +843,73 @@ test "search: label: finds mail and files, and an agent learns nothing of the la
         assert run(mut s, me, .SearchThreads { query: "label:secret", before: .None, limit: 9, count: false }, NOW)? is .Found { list: all, .. } && all.len() == 1
     }
 }
+
+test "sent: an answer has the same recipient fields each time, and the owner has all of them" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let _ = s.set_folders(a, [store.RemoteFolder { remote: "S", path: "Sent", role: "sent" }])?
+        let sent: i64 = 0
+        for f in s.folders(.Some(a))? { if f.role == "sent" { sent = f.id } }
+        // The first has all three fields, the second only one of them, and the third none of that.
+        let heads: Vec<str> = ["To: Bo <bo@example.test>\r\nCc: Eva <eva@example.test>\r\nBcc: Zoe Quist <zoe@example.org>\r\n", "Bcc: Zoe Quist <zoe@example.org>\r\n", "To: Bo <bo@example.test>\r\n"]
+        let files: Vec<Vec<u8>> = [std.bytes.of_str("From: Me <me@example.com>\r\n${heads[i]}Subject: S$i\r\nDate: Tue, 1 Dec 2026 10:00:${i + 10} +0100\r\nMessage-ID: <s$i@example.com>\r\n\r\nzebra\r\n") for i in 0..3]
+        let _ = s.add(sent, files, true, NOW)?
+        let ids: Vec<i64> = [r.id for r in s.messages(.Folder { id: sent }, .None, 9)?]
+        assert ids.len() == 3
+        for (who, all) in [(Caller.owner(), true), (Caller.with("helper", [(a, .Read)]), false), (Caller.with("writer", [(a, .Draft)]), false)] {
+            for query in ["zoe", "to:zoe", "quist", "to:quist", "zoe@example.org", "zebra", "in:sent"] {
+                for best in [false, true] {
+                    let out: Output = run(mut s, who, .SearchThreads { query: query.clone(), before: .None, limit: 9, count: true, best }, NOW)?
+                    let said: str = out.json().lower()
+                    // The owner is told where the word is, and who the second one went to.
+                    if (said.contains("zoe") || said.contains("quist")) != all { assert "$query $best ${who.name}" == "" }
+                    if !query.contains("e") || query == "zoe" || query == "to:zoe" || query == "zoe@example.org" { assert out is .Found { list: hits, total, .. } && total == .Some(hits.len()) && (query == "in:sent" || (hits.len() > 0) == all) }
+                }
+            }
+            for (word, both) in [("zoe", false), ("bo", true), ("eva", true)] { assert run(mut s, who, .FindPeople { query: word.clone(), limit: 9, account: .None }, NOW)? is .People { list: some } && some.len() == (if both || all { 1 } else { 0 }) }
+            let list: Output = run(mut s, who, .ListThreads { folder: .Some(sent), before: .None, limit: 9 }, NOW)?
+            assert list.json().contains("Zoe") == all && list.json().contains("Bo") && list is .Threads { list: rows } && rows.view_of().any({ r => r.to == store.NOBODY_NAMED }) != all
+            // The other two fields are found by both.
+            for (query, word) in [("to:eva", "Eva"), ("to:bo", "Bo")] {
+                assert run(mut s, who, .SearchThreads { query: query.clone(), before: .None, limit: 9, count: true }, NOW)? is .Found { list: hits, .. } && hits.len() > 0 && hits.view_of().all({ h => h.why is .Some(e) && e.place == "to" && e.word == word })
+            }
+            for id in ids {
+                for call in [Call.Read { message: id }, .GetHtml { message: id, pictures: false }, .MessageMarkdown { message: id }, .ThreadMarkdown { thread: s.message(id)?.thread }, .Search { query: "zebra", before: .None, limit: 9 }] {
+                    let read: Result<Output, Refusal> = try run(mut s, who, call, NOW)
+                    if read is .Ok(o) { assert !o.json().lower().contains("zoe") && !o.json().lower().contains("quist") }
+                }
+            }
+        }
+        // What an agent writes itself, it reads as it wrote it.
+        let writer: Caller = Caller.with("writer", [(a, .Draft)])
+        let made: Output = run(mut s, writer, .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(a), bcc: .Some("zoe@example.org"), body: .Some("Words") } }, NOW)?
+        assert made.json().contains("zoe@example.org") || run(mut s, writer, .ListDrafts { account: .None }, NOW)?.json().contains("zoe@example.org")
+    }
+}
+
+test "drafts: whoever only reads is told how many get a copy, and whoever writes keeps them when something else is changed" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let made: store.Saved = s.new_draft(a, .New, .None, store.Edit { to: .Some("ida@example.test"), bcc: .Some("Zoe <zoe@example.org>, bo@example.test"), body: .Some("Words") }, "owner", store.GROWS, NOW)?
+        let d: i64 = made.draft
+        for (who, told) in [(Caller.owner(), true), (Caller.with("reader", [(a, .Read)]), false), (Caller.with("sorter", [(a, .Sort)]), false), (Caller.with("writer", [(a, .Draft)]), true)] {
+            for call in [Call.ReadDraft { draft: d }, .ListDrafts { account: .None }] {
+                let out: Output = run(mut s, who, call, NOW)?
+                let said: str = out.json()
+                if said.contains("zoe@example.org") != told || said.contains("\"bcc_count\":2") == told { assert "${who.name}: $said" == "" }
+                assert said.contains("ida@example.test") && Output.from_json(call.action(), std.json.decode_value_bytes(said, 32)?)?.json() == said
+            }
+        }
+        let writer: Caller = Caller.with("writer", [(a, .Draft)])
+        let _ = run(mut s, writer, .WriteDraft { draft: .Some(d), version: .Some(made.version), what: store.Edit { subject: .Some("Plan") } }, NOW)?
+        assert s.draft(d)?.bcc.contains("zoe@example.org") && s.draft(d)?.bcc.contains("bo@example.test") && s.draft(d)?.subject == "Plan" && s.draft(d)?.bcc_count == 0
+        // Whoever only reads can change nothing in it.
+        assert (try run(mut s, Caller.with("reader", [(a, .Read)]), .WriteDraft { draft: .Some(d), version: .None, what: store.Edit { subject: .Some("Other") } }, NOW)) is .Err(.NotAllowed { .. })
+        assert s.draft(d)?.bcc.contains("zoe@example.org") && s.draft(d)?.subject == "Plan"
+    }
+}
+

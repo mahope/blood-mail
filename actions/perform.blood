@@ -32,17 +32,21 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             for i in ids.len() - std.num.min(ids.len(), MOST_READ)..ids.len() { list.push(read(mut s, who, ids[i])?) }
             .Thread { list, total: ids.len() }
         }
-        .Search { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), true, now)?,
-        .SearchNewest { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), false, now)?,
+        .Search { query, before, limit } => search(mut s, who, query, accounts, before, std.num.min(limit, MOST), true, now)?,
+        .SearchNewest { query, before, limit } => search(mut s, who, query, accounts, before, std.num.min(limit, MOST), false, now)?,
         .SearchThreads { query, before, limit, count, zone, best } => by_thread(mut s, who, query, accounts, if best { .None } else { before }, std.num.min(limit, MOST), count, now, zone, best)?,
         .ListFiles { query, layout, before, limit, zone, .. } => {
-            let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts, now, zone)?
+            let (q, within): (core.Query, Vec<i64>) = understood(mut s, who, query, accounts, now, zone)?
             // With nothing but `file:` only names are looked at, and all of those are here.
             let names: bool = q.terms.view_of().all({ t => t.field is .File })
+            let list: Vec<store.FileRow> = s.find_files(q, within, layout, before, std.num.min(limit, MOST))?
             let reach: store.Reach = s.reach(q, within)?
-            .Files { list: s.find_files(q, within, layout, before, std.num.min(limit, MOST))?, reach: if names { store.Reach { to_read: 0, closed: 0, shallow: false, ..reach } } else { reach } }
+            .Files { list, reach: if names { store.Reach { to_read: 0, closed: 0, shallow: false, ..reach } } else { reach } }
         }
-        .FindPeople { query, limit, .. } => .People { list: s.people(accounts, query, std.num.min(limit, MOST))? },
+        .FindPeople { query, limit, .. } => {
+            if !who.owner { s.begin_heads()? }
+            .People { list: s.people(accounts, query, std.num.min(limit, MOST), who.owner)? }
+        }
         .MessageMarkdown { message, quotes } => {
             let raw: Vec<u8> = s.raw(message)?
             .Markdown { text: parsed(raw)?.markdown(raw, quotes), threads: [], missing: [] }
@@ -468,6 +472,11 @@ priv fn shown_to(mut s: store.Store, who: Caller, draft: store.Draft) -> store.D
     if !who.owner && draft.about is .Some(about) && !who.sees(s.message(about)?.account) { out.about = .None }
     // It can be the number of one that it does not see. The words are with the draft.
     if !who.owner { out.sign = 0 }
+    // Whoever only reads is told how many there are.
+    if !who.owner && !who.access(draft.account).allows(.Draft) {
+        out.bcc_count = core.parse_addresses(draft.bcc).len().to_i64()
+        out.bcc = ""
+    }
     out
 }
 
@@ -730,10 +739,14 @@ priv fn read(mut s: store.Store, who: Caller, id: i64) -> Mail needs { std.sys.F
 }
 
 /// What a search asks for, and in which of `accounts`.
-priv fn understood(mut s: store.Store, query: str, accounts: Vec<i64>, now: i64, zone: i64) -> (core.Query, Vec<i64>) needs { std.sys.Fs } fails { store.Error } {
+priv fn understood(mut s: store.Store, who: Caller, query: str, accounts: Vec<i64>, now: i64, zone: i64) -> (core.Query, Vec<i64>) needs { std.sys.Fs } fails { store.Error } {
     let r: Result<core.Query, core.BadQuery> = try core.parse_query(query, now, zone)
     if r is .Err(e) { fail .Invalid { why: e.why() } }
     let .Ok(q) = move r else { fail .Invalid { why: "this search is not understood" } }
+    if !who.owner {
+        q.all = false
+        s.begin_heads()?
+    }
     let within: Vec<i64> = accounts.clone()
     if q.account.len() > 0 {
         let name: str = q.account.lower()
@@ -746,9 +759,12 @@ priv fn understood(mut s: store.Store, query: str, accounts: Vec<i64>, now: i64,
     (q, within)
 }
 
-priv fn search(mut s: store.Store, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
-    let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts, now, 0)?
-    if !count { return .Messages { list: s.search_newest(q, within, before, limit)?, total: .None, reach: s.reach(q, within)? } }
+priv fn search(mut s: store.Store, who: Caller, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let (q, within): (core.Query, Vec<i64>) = understood(mut s, who, query, accounts, now, 0)?
+    if !count {
+        let list: Vec<store.Row> = s.search_newest(q, within, before, limit)?
+        return .Messages { list, total: .None, reach: s.reach(q, within)? }
+    }
     let found: store.Found = s.search(q, within, before, limit)?
     .Messages { list: found.rows.clone(), total: .Some(found.total), reach: s.reach(q, within)? }
 }
@@ -768,7 +784,7 @@ priv fn in_a_file(mut s: store.Store, message: i64) -> core.Excerpt needs { std.
 }
 
 priv fn by_thread(mut s: store.Store, who: Caller, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool, now: i64, zone: i64, best: bool) -> Output needs { std.sys.Fs } fails { store.Error } {
-    let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts, now, zone)?
+    let (q, within): (core.Query, Vec<i64>) = understood(mut s, who, query, accounts, now, zone)?
     let found: Vec<store.ThreadRow> = if limit == 0 { [] } else if best { s.best_threads(q, within, limit, now, true)? } else { s.search_threads(q, within, before, limit, true)? }
     // Another agent may not see what is being written, nor what words there are in the mail of others.
     let drafts: Vec<store.Draft> = if who.owner && before is .None { s.find_drafts(q, within, MOST_DRAFTS)? } else { [] }
@@ -801,7 +817,8 @@ priv fn by_thread(mut s: store.Store, who: Caller, query: str, accounts: Vec<i64
         s.say_rest(mut found)?
         for i in 0..list.len() { list[i].thread = found[i].clone() }
     }
-    .Found { list, drafts, meant, total: if count { .Some(s.count_threads(q, within)?) } else { .None }, reach: s.reach(q, within)? }
+    let total: Option<u64> = if count { .Some(s.count_threads(q, within)?) } else { .None }
+    .Found { list, drafts, meant, total, reach: s.reach(q, within)? }
 }
 
 priv fn bring_in(mut s: store.Store, account: str, address: str, files: Vec<Vec<u8>>, seen: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
