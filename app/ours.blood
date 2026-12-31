@@ -1,0 +1,766 @@
+namespace app
+
+// The page about the owner's own devices: an account on a server that makes them alike. What it does is what the command line does, with the
+// same actions, and the daemon does the work. See docs/adr/0027-devices-client.md. How the page looks is in ours_look.blood.
+//
+// A password, a code and an invitation are never in an errand, an answer or a call to the daemon, because those are copied. They go from [[MyDevices]] to
+// [[Post]], and the task beside the window puts them in the vault, where the daemon finds them. The code comes back the same way.
+
+/// What the page is about now. `Look` is how it goes, and says nothing that has to be written.
+@derive(Copy, Eq, Show)
+enum OursStep { Look, Make, SignIn, Code, Accounts, Out, NewKey, Show, Leave }
+
+/// The fields that are not passwords. The code and the invitation are shown while they are written, because nobody writes so many letters blind.
+@derive(Copy, Eq, Show)
+enum OursBlank { Server, User, Invitation, Code, Device }
+
+/// What is asked for. None of what the owner keeps secret is in it.
+@derive(Eq)
+enum OursDo {
+    Make { url: str, user: str, device: str }
+    SignIn { url: str, user: str, device: str }
+    NewKey { without: str }
+    Check
+    Answer { question: i64, yes: bool }
+    Leave
+    /// Asks the server now, and often for a while after it.
+    News
+    /// The owner has said that the code in this file is kept.
+    Saw { file: i64 }
+    /// Which accounts the devices share: numbers with a space between. `passwords` are those among them whose password comes along.
+    Choose { accounts: str, passwords: str }
+    /// Reads the code in the vault. It comes in [[Post.code]].
+    Code { url: str, user: str, file: i64 }
+}
+
+enum OursAct {
+    Open { step: OursStep }
+    /// To another part of the open page.
+    Turn { step: OursStep }
+    /// Asks whether to take out the device with this mark.
+    Out { mark: str }
+    Fill { which: OursBlank, text: str }
+    Secret { again: bool, change: ui.FieldChange }
+    /// On to what is missing, and else the same as `Go`.
+    Enter
+    Go
+    Answer { question: i64, yes: bool }
+    /// Gives up making the account, or signing in, before the server has answered.
+    Stop
+    CopyCode
+    Kept
+    /// Asks the server now what the other devices did.
+    News
+    /// The page is still open, so the server is asked once more.
+    Glance { visit: u64 }
+    /// The questions have stood still for a while, so whoever presses now has seen them there.
+    Settled { turn: u64 }
+    Share { account: i64 }
+    AllAccounts
+    /// Somebody tried to copy a password.
+    Copied
+}
+
+/// An account in the list to choose from.
+@derive(Copy, Eq, Show)
+struct Along { account: i64, shared: bool, password: bool }
+
+struct MyDevices {
+    open: bool = false
+    visit: u64 = 0
+    shown: bool = false
+    step: OursStep = .Look
+    /// What the daemon said last.
+    about: Option<actions.Devices> = .None
+    server: str = ""
+    user: str = ""
+    invitation: str = ""
+    code: str = ""
+    device: Option<str> = .None
+    password: Secret = Secret {}
+    again: Secret = Secret {}
+    /// The mark of the device that is to go.
+    out: str = ""
+    /// On their way to the vault, in the order of [[OursDo.words]].
+    leaving: Vec<str> = []
+    /// The number of what this window asked for with a password and is not done, and which part of the page that was. 0 is nothing.
+    asked: i64 = 0
+    asker: OursStep = .Look
+    /// It was done while the page was closed, so there is a code that nobody has seen.
+    owed: bool = false
+    /// The code, while it is on the screen, and what is done after it.
+    seen: str = ""
+    after: OursStep = .Look
+    /// The file with the code that the owner has kept, until the daemon knows it too.
+    kept: i64 = 0
+    /// What is chosen in the list, once the owner has begun.
+    along: Option<Vec<Along>> = .None
+    why: str = ""
+    /// The questions on the screen, and whether they have stood there for [[STILL_MS]]. The next one takes the place of one that was answered.
+    shown_now: Vec<i64> = []
+    settled: bool = false
+    turn: u64 = 0
+    /// The page was opened, and the server is asked once it is known that there is one.
+    asks_news: bool = false
+    /// Which opening of the page this is, how often the server was asked by itself since then, and whether the next time is waited for.
+    opening: u64 = 0
+    glances: u64 = 0
+    waits: bool = false
+    /// How many accounts were chosen, and when all was well before that. Until that changes they are on their way.
+    sent: Option<(u64, i64)> = .None
+    /// This device was signed in a moment ago, so the others have a question about it.
+    is_new: bool = false
+    /// The account that was let to send a moment ago, until the daemon has said whether it has a password for that.
+    sends_now: i64 = 0
+    /// The last question that the owner was told about.
+    told: i64 = 0
+}
+
+/// While the page is open the server is asked so often what the other devices did, and so many times.
+const GLANCE_MS: i64 = 20_000
+const MOST_GLANCES: u64 = 30
+
+/// A second press in the same place comes sooner than this.
+const STILL_MS: i64 = 1000
+
+fn MyDevices.wipe(mut o: MyDevices) {
+    o.password.wipe()
+    o.again.wipe()
+    std.text.zeroize(mut o.code)
+    std.text.zeroize(mut o.invitation)
+    std.text.zeroize(mut o.seen)
+    o.code = ""
+    o.invitation = ""
+    o.seen = ""
+}
+
+fn OursDo.call(d: OursDo) -> Option<actions.Call> {
+    match d {
+        .Make { url, user, device } => .Some(.MakeDevices { url: url.clone(), user: user.clone(), device: device.clone() }),
+        .SignIn { url, user, device } => .Some(.JoinDevices { url: url.clone(), user: user.clone(), device: device.clone() }),
+        .NewKey { without } => .Some(.ChangeDevicesKey { without: without.clone() }),
+        .Check => .Some(.CheckDevicesPassword),
+        .Answer { question, yes } => .Some(.AnswerDevices { question, yes }),
+        .Leave => .Some(.LeaveDevices),
+        .Saw { file } => .Some(.SawDevicesCode { file }),
+        .News => .Some(.Sync { account: .None }),
+        .Choose { accounts, passwords } => .Some(.ChooseShared { accounts: accounts.clone(), passwords: passwords.clone() }),
+        .Code => .None,
+    }
+}
+
+/// What goes to the vault before this is asked for, by the names that `devices` has for it.
+fn OursDo.words(d: OursDo) -> Vec<str> {
+    match d {
+        .Make => [devices.PASSWORD, devices.INVITATION],
+        .SignIn => [devices.PASSWORD, devices.CODE],
+        .NewKey | .Check => [devices.PASSWORD],
+        _ => [],
+    }
+}
+
+/// Does what was asked for, in the task beside the window.
+fn do_ours(e: Errand, what: OursDo, v: vault.Vault, post: std.sync.Shared<std.sync.Mutex<Post>>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Answer needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let (secrets, home): (Vec<str>, (str, str)) = post.with_mutex({ mut p => (std.mem.replace(mut p.secrets, []), p.home.clone() ?? ("", "")) })
+    defer wipe_all(mut secrets)
+    if what is .Code { url, user, file } {
+        let r: Result<str, vault.Error> = try devices.code_text(v, url, user, file)
+        return match move r {
+            .Ok(code) => {
+                post.with_mutex({ mut p => p.code = code.clone() })
+                std.text.zeroize(mut code)
+                Answer { errand: e.clone(), got: [.OursCode], failed: .None }
+            }
+            .Err(why) => Answer { errand: e.clone(), got: [], failed: .Some(.Failed { why: why.text() }) },
+        }
+    }
+    let names: Vec<str> = what.words()
+    let kept: Result<(), vault.Error> = try {
+        if names.len() == secrets.len() { for i in 0..names.len() { v.save(devices.owner_of(names[i], home.0, home.1), secrets[i])? } }
+    }
+    let lacks: bool = names.len() > 0 && secrets.len() != names.len()
+    let a: Answer = if kept is .Err(why) { Answer { errand: e.clone(), got: [], failed: .Some(.Failed { why: why.text() }) } } else if lacks { Answer { errand: e.clone(), got: [], failed: .Some(.Failed { why: "the password did not come along. Write it again" }) } } else { fetch(e, today(), ask) }
+    // Nobody uses them, so they are not left there. When the answer was lost, the daemon can be using them, and it takes them away itself.
+    if a.failed is .Some(why) && a.got.len() == 0 && !(why is .Failed) { for n in names { let _ = try v.forget_one(devices.owner_of(n, home.0, home.1)) } }
+    a
+}
+
+// What the page shows.
+
+/// Whether the page is what the window shows. The form for an account lies over it.
+fn State.in_ours(s: State) -> bool { s.ours.open && !s.join.wanted && !s.writing && !s.open && s.opening == 0 && s.asked is .None }
+
+fn State.ours_now(s: State) -> actions.Devices { s.ours.about.clone() ?? actions.Devices { state: "none", questions: 0 } }
+
+/// Whether this device has keys, so that it is a part of an account.
+fn State.is_signed_in(s: State) -> bool { s.ours_now().file > 0 }
+
+/// An account is being made or signed in to for the first time. That can still be given up.
+fn State.gets_in(s: State) -> bool {
+    let a: actions.Devices = s.ours_now()
+    a.file == 0 && (a.errand == "make" || a.errand == "sign-in")
+}
+
+/// Something is asked for or being done, and nothing else can be asked for meanwhile.
+fn State.ours_busy(s: State) -> bool { s.ours.about is .Some(a) && a.errand != "" || s.doing is .Some(d) && holds_up(d) || s.todo.view_of().any({ d => holds_up(d) }) }
+
+/// That the code is kept is told beside what the owner goes on with, and so is a question for news.
+priv fn holds_up(d: Do) -> bool { d is .Ours { what } && !(what is .Saw { .. } | .News) }
+
+/// The server that is asked, for the owner.
+fn State.ours_server(s: State) -> str {
+    let a: actions.Devices = s.ours_now()
+    let url: str = if a.file > 0 || a.errand != "" { a.url.clone() } else { address_of(s.ours.server) }
+    let r: Result<net.Address, net.Error> = try net.Address.parse(url)
+    if r is .Ok(at) { at.place() } else { "the server" }
+}
+
+/// Nobody writes the beginning of an address.
+priv fn address_of(written: str) -> str {
+    let t: str = written.trim().clone()
+    if t == "" || t.contains("://") { t } else { "https://$t" }
+}
+
+fn State.ours_device(s: State) -> str { s.ours.device.clone() ?? if s.touch { "Phone" } else { "Computer" } }
+
+fn State.ours_value(s: State, which: OursBlank) -> str {
+    match which {
+        .Server => s.ours.server.clone(),
+        .User => s.ours.user.clone(),
+        .Invitation => s.ours.invitation.clone(),
+        .Code => s.ours.code.clone(),
+        .Device => s.ours_device(),
+    }
+}
+
+/// The fields that this part of the page has, in their order. The passwords are `.None`, the second one twice.
+fn State.ours_blanks(s: State) -> (Vec<OursBlank>, bool, bool) {
+    match s.ours.step {
+        .Make => ([.Server, .User, .Invitation, .Device], true, true),
+        .SignIn => (if s.is_signed_in() { [.Code] } else { [.Server, .User, .Code, .Device] }, true, false),
+        .Out | .NewKey | .Show => ([], true, false),
+        _ => ([], false, false),
+    }
+}
+
+/// The accounts here that have a server. One from an older list that is gone is not among them.
+fn State.ours_along(s: State) -> Vec<Along> {
+    let known: Vec<actions.SharedAccount> = s.ours_now().accounts
+    let out: Vec<Along> = []
+    for h in s.with_server() {
+        let one: Along = Along { account: h.account, shared: false, password: false }
+        for x in known { if x.account == h.account { one = Along { account: h.account, shared: x.shared, password: x.password } } }
+        if s.ours.along is .Some(mine) { for x in mine { if x.account == h.account { one = x } } }
+        // One that signs in with a browser has no password.
+        if h.provider != "" { one.password = false }
+        out.push(one)
+    }
+    out
+}
+
+/// The accounts that cannot be read here, because they have no password on this device.
+fn State.without_password(s: State) -> Vec<actions.Health> {
+    let out: Vec<actions.Health> = []
+    for h in s.with_server() {
+        // That is how the daemon says it.
+        let missing: vault.Error = .Missing { name: if h.provider == "" { h.name.clone() } else { vault.Owner.for_sign_in(h.name, "", "").name } }
+        if h.problem == missing.text() { out.push(h.clone()) }
+    }
+    out
+}
+
+/// Whether an account that may send has no password for that here. The daemon says so.
+fn State.lacks_sending(s: State, account: i64) -> bool { s.health.view_of().any({ h => h.account == account && h.sends_mute && !h.read_only && h.provider == "" }) }
+
+/// The daemon has said how the accounts are. One that was let to send a moment ago can lack the password for that, because it came from another device.
+fn State.asks_for_sending(mut s: State) {
+    let account: i64 = s.ours.sends_now
+    if account == 0 || !s.lacks_sending(account) { return }
+    s.ours.sends_now = 0
+    // What the owner has opened meanwhile stays.
+    if s.in_ours() { return s.join_with(.Again { account }) }
+    s.say_for("${shown_name(s.account_name(account))} has no password for sending yet. Press here to write it", 10_000)
+    s.note_does = .Some(.Join { it: .Again { account } })
+}
+
+/// The next account to write a password for, after the one that has just got its own.
+fn State.goes_on_to(s: State, done: i64) -> Option<i64> {
+    if !s.ours.open { return .None }
+    let all: Vec<actions.Health> = [h.clone() for h in s.without_password() if h.provider == "" && h.account != done]
+    // Those after it come first, so that one that was passed over is not asked for at once again.
+    for h in all { if h.account > done { return .Some(h.account) } }
+    if all.len() > 0 { .Some(all[0].account) } else { .None }
+}
+
+/// Where the password of an account goes.
+fn password_goes(h: actions.Health) -> str {
+    let out: Vec<str> = []
+    for url in [h.url.clone(), h.sends_at.clone()] {
+        let r: Result<net.Address, net.Error> = try net.Address.parse(url)
+        if r is .Ok(at) && !out.contains(at.place()) { out.push(at.place()) }
+    }
+    if out.len() == 0 { core.clean_line(h.url) } else { std.text.join(out, " and ") }
+}
+
+fn State.ours_out(s: State) -> Option<actions.Device> {
+    for d in s.ours_now().list { if d.mark == s.ours.out && !d.here { return .Some(d.clone()) } }
+    .None
+}
+
+/// Whether there is a code that the owner has not kept.
+fn State.has_new_code(s: State) -> bool { s.ours.about is .Some(a) && a.new_code && a.file != 0 && a.file != s.ours.kept && a.errand == "" }
+
+/// What went wrong, and what the owner can do about it. The words are those of `devices` and `net`.
+fn ours_advice(why: str) -> str {
+    if why == "" { return "" }
+    if why.starts_with("it could not be done in time") {
+        let at: u64 = why.find(": ") ?? why.len()
+        let rest: str = if at < why.len() { " ${ours_advice(why[at + 2..why.len()].clone())}" } else { "" }
+        return "It took too long, so nothing more is tried.$rest Look at whether this device is online and at the address of the server, and try again."
+    }
+    if why.contains("did not accept the name") { return "The server did not accept this, and does not say why. Write the password again, and compare the server, the name and the code with what you kept." }
+    if why.contains("password is not right") { return "The password is not right. Write it again." }
+    if why.contains("invitation") { return "The server does not know this invitation. Copy all of it once more, or ask whoever runs the server for a new one." }
+    if why.contains("account with this name") { return "Somebody has this name on the server already. If you tried to make it a moment ago, use the same password as then. If you have the account code, sign in instead. If it is not yours, choose another name." }
+    if why.contains("asks to wait") || why.contains("asks this device to wait") { return "There were too many tries, so the server asks you to wait ${wait_in(why)}." }
+    if why.contains("no more room") { return "There is no more room on the server. Whoever runs it can make some." }
+    if why.contains("speaks another version") { return "The server and this app are not of the same age. Update the older one." }
+    if why.ends_with(".") { sentence(why) } else { "${sentence(why)}." }
+}
+
+/// How long that is, from words with "wait N seconds" in them.
+priv fn wait_in(why: str) -> str {
+    let at: u64 = why.find("wait ") ?? return "a while"
+    let rest: Vec<str> = why[at + 5..why.len()].clone().split(" ")
+    let n: i64 = std.num.parse_i64(rest[0]) ?? 0
+    if n <= 0 { "a while" } else if n <= 90 { "$n seconds" } else { "${(n + 59) / 60} minutes" }
+}
+
+/// What a screen reader hears when the page changes.
+fn State.ours_says(s: State) -> str {
+    if s.ours.why != "" { return s.ours.why.clone() }
+    let title: str = s.ours_title()
+    if s.ours_busy() { return "$title. ${s.ours_waits()}" }
+    let asked: Vec<actions.DeviceAsks> = s.ours_now().asked
+    if s.ours.step is .Look && asked.len() > 0 { return "$title. ${ours_words(asked[0])}" }
+    title
+}
+
+fn State.ours_title(s: State) -> str {
+    match s.ours.step {
+        .Look => if s.is_signed_in() { "Your devices" } else { "Use it on more devices" },
+        .Make => "Use it on more devices",
+        .SignIn => if s.is_signed_in() { "Sign in again" } else { "Sign in to a ${program.TITLE} account" },
+        .Code => "Your account code",
+        .Accounts => "Which accounts come along?",
+        .Out => if s.ours_out() is .Some(d) { "Take out ${s.device_name(d)}" } else { "Take out a device" },
+        .NewKey => "A new code",
+        .Show => "See the code",
+        .Leave => "Sign this device out",
+    }
+}
+
+/// What a device is called. When two are called the same, each has its mark too, which is also seen on the device itself.
+fn State.device_name(s: State, d: actions.Device) -> str {
+    let same: bool = s.ours_now().list.view_of().any({ x => x.mark != d.mark && x.name.trim().lower() == d.name.trim().lower() })
+    let mark: str = core.with_hidden_shown(d.mark)
+    if same { "${shown_name(d.name)} (${mark[0..mark.floor_char_boundary(8)]})" } else { shown_name(d.name) }
+}
+
+fn shown_name(name: str) -> str { short(core.with_hidden_shown(name), 80) }
+
+/// A question as the owner reads it. What it says about the devices is the daemon's, and stays as it is.
+fn ours_words(q: actions.DeviceAsks) -> str {
+    // Such a one has a button of its own.
+    let end: str = ". The answer only takes this away"
+    let t: str = if q.words.ends_with(end) { q.words[0..q.words.len() - end.len()].clone() } else { q.words.clone() }
+    // Its buttons say what they do.
+    if deletes(q) { t = t.replace("Yes removes it", "\"$REMOVE\" removes it").replace("No keeps it", "\"$KEEP\" keeps it") }
+    if t.ends_with(".") || t.ends_with("?") { core.with_hidden_shown(t) } else { "${core.with_hidden_shown(t)}." }
+}
+
+/// A yes takes an account with its mail away from this device.
+fn deletes(q: actions.DeviceAsks) -> bool { q.kind == "account" || q.kind == "missing" }
+
+const REMOVE: str = "Remove it from this device"
+const KEEP: str = "Keep it"
+
+/// There is nothing to say yes or no to. It only has to be seen.
+fn only_tells(q: actions.DeviceAsks) -> bool { q.kind == "work" || q.kind == "lost" || q.kind == "passed" || q.kind == "unshared" }
+
+/// What is being done, and how long that goes on.
+fn State.ours_waits(s: State) -> str {
+    let a: actions.Devices = s.ours_now()
+    let at: str = s.ours_server()
+    let what: str = match a.errand {
+        "make" => "Making the account at $at.",
+        "sign-in" => "Signing in at $at.",
+        "new-key" => "Making a new key and a new code.",
+        "check" => "Asking $at about the password.",
+        "leave" => "Signing this device out.",
+        _ => "One moment.",
+    }
+    if a.errand == "" { return what }
+    if a.trouble == "" { return "$what It can take a minute." }
+    "$what ${ours_advice(a.trouble)} It is tried again by itself, for ${devices.PATIENCE / 60} minutes at the most."
+}
+
+// What the owner does.
+
+fn State.ours_with(mut s: State, move it: OursAct) {
+    if it is .Open { step } { return s.open_ours(step) }
+    if !s.in_ours() {
+        // It goes on when the page is there again.
+        if it is .Glance { visit } && visit == s.ours.opening { s.ours.waits = false }
+        if it is .Secret { change, .. } { std.text.zeroize(mut change.text) }
+        return
+    }
+    match move it {
+        .Open => {}
+        .Turn { step } => s.turn_ours(step)
+        .Out { mark } => {
+            s.turn_ours(.Out)
+            s.ours.out = mark
+        }
+        // While the server is asked, the form is what it was asked with.
+        .Fill { which, text } => if !s.ours_busy() && text.len() <= store.MAX_FIELD {
+            s.ours.why = ""
+            match which {
+                .Server => s.ours.server = text
+                .User => s.ours.user = text
+                .Invitation => s.ours.invitation = text
+                .Code => s.ours.code = text
+                .Device => s.ours.device = .Some(text)
+            }
+        }
+        .Secret { again, change } => if s.ours_busy() { std.text.zeroize(mut change.text) } else if again { s.ours.again.take(move change) } else { s.ours.password.take(move change) }
+        .Enter => if s.ours_missing() is .Some((at, _)) { s.aim = .Some(at) } else { s.ours_goes() }
+        .Go => s.ours_goes()
+        // Only what is on the screen now can be answered.
+        .Answer { question, yes } => if !s.ours_busy() && s.ours.settled && s.ours_now().asked.view_of().any({ q => q.id == question }) { s.asks_ours(.Answer { question, yes }) }
+        .Stop => if s.gets_in() {
+            s.ours.asked = 0
+            s.asks_ours(.Leave)
+        }
+        .CopyCode => if s.ours.seen != "" {
+            s.put_on_clipboard(s.ours.seen)
+            s.say_for("The code is copied. Put it somewhere safe, and copy something else after that", 8000)
+        }
+        .News => if s.is_signed_in() {
+            s.asks_ours(.News)
+            s.say("Asking what your other devices did")
+        }
+        .Glance { visit } => if visit == s.ours.opening {
+            s.ours.waits = false
+            s.ours.glances += 1
+            // Asking for news asks for mail too. A server that said no to a password is not asked with it again and again.
+            if s.is_signed_in() && !s.health.view_of().any({ h => h.problem != "" && !h.problem.contains("no password") }) { s.asks_ours(.News) }
+        }
+        .Settled { turn } => if turn == s.ours.turn { s.ours.settled = true }
+        .Kept => if s.ours.step is .Code && s.ours.seen != "" {
+            s.ours.kept = s.ours_now().file
+            s.asks_ours(.Saw { file: s.ours.kept })
+            s.turn_ours(s.ours.after)
+        }
+        // Never more than was said yes to: what a password was chosen for goes when the account does.
+        .Share { account } => s.choose_along({ x => if x.account == account { Along { account, shared: !x.shared, password: x.password && !x.shared } } else { x } })
+        .AllAccounts => {
+            let on: bool = !s.ours_along().view_of().all({ x => x.shared })
+            s.choose_along({ x => Along { shared: on, password: on && x.password, ..x } })
+        }
+        .Copied => s.say("A password cannot be copied from here")
+    }
+}
+
+priv fn State.choose_along(mut s: State, next: |Along| -> Along) { if s.ours.step is .Accounts && !s.ours_busy() { s.ours.along = .Some([next(x) for x in s.ours_along()]) } }
+
+priv fn State.open_ours(mut s: State, step: OursStep) {
+    s.palette = false
+    // A server is being asked about an account, and its password is not kept anywhere.
+    if s.join.asking.len() > 0 { return s.say_for("Finish the account first, or stop it", 4000) }
+    if s.joins() || s.join.wanted { s.leave_join() }
+    s.close_sheet()
+    s.asked = .None
+    s.seeing = 0
+    s.open = false
+    s.ours.open = true
+    s.ours.visit = s.visit
+    s.turn_ours(step)
+    s.ours.asks_news = true
+    s.ours.opening += 1
+    s.ours.glances = 0
+    s.ours.waits = false
+    if s.ours.owed { s.wants_code() }
+    s.look()
+}
+
+/// Leaves what was written. Nothing is kept of a password or a code.
+fn State.turn_ours(mut s: State, step: OursStep) {
+    s.ours.wipe()
+    s.ours.why = ""
+    s.ours.out = ""
+    s.ours.along = .None
+    s.ours.step = step
+    // Without an account there is nothing to look at, so the page begins with how to get one.
+    if s.ours.about is .Some(_) { s.begins_ours() }
+    s.ours.shown = false
+}
+
+/// From looking at how it goes to how to get an account, once it is known that there is none.
+priv fn State.begins_ours(mut s: State) {
+    if !(s.ours.step is .Look) || s.is_signed_in() || s.ours_busy() || s.ours.why != "" { return }
+    // A phone without any mail most likely has an account to sign in to. Either page leads to the other.
+    s.ours.step = if s.touch && s.with_server().len() == 0 { .SignIn } else { .Make }
+    s.ours.shown = false
+}
+
+fn State.close_ours(mut s: State) {
+    if !s.ours.open { return }
+    s.turn_ours(.Look)
+    s.ours.open = false
+    s.ours.is_new = false
+}
+
+/// Esc, or the button that says so: back to how it goes, and then away from the page.
+fn State.back_from_ours(mut s: State) { if s.ours.step is .Look || !s.is_signed_in() { s.close_ours() } else { s.turn_ours(.Look) } }
+
+/// After everything that happens. The page gives way to what is opened over it, apart from the form for an account, after which it is here again.
+fn State.follow_ours(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.ours.open { s.keep_ours() }
+    if s.in_ours() && s.ours.step is .Look && s.is_signed_in() && !s.ours.waits && s.ours.glances < MOST_GLANCES {
+        s.ours.waits = true
+        cmds.after(std.time.millis(GLANCE_MS), .Ours { it: .Glance { visit: s.ours.opening } })
+    }
+    let questions: Vec<i64> = if s.in_ours() && s.ours.step is .Look { [q.id for q in s.ours_now().asked] } else { [] }
+    if questions == s.ours.shown_now { return }
+    s.ours.shown_now = questions.clone()
+    s.ours.settled = false
+    s.ours.turn += 1
+    if questions.len() > 0 { cmds.after(std.time.millis(STILL_MS), .Ours { it: .Settled { turn: s.ours.turn } }) }
+}
+
+priv fn State.keep_ours(mut s: State) {
+    if s.ours.asks_news && s.ours.about is .Some(_) {
+        s.ours.asks_news = false
+        if s.is_signed_in() { s.asks_ours(.News) }
+    }
+    if s.visit != s.ours.visit || s.writing || s.open || s.opening != 0 || s.asked is .Some(_) { return s.close_ours() }
+    // What it was about can be gone, and the first answer can come after the page.
+    let a: actions.Devices = s.ours_now()
+    if s.ours.step is .Make && a.file > 0 && s.ours.asked == 0 && !s.ours_busy() { s.turn_ours(.Look) }
+    if s.ours.about is .Some(_) { s.begins_ours() }
+    if s.ours.step is .Out && s.ours_out() is .None && !s.ours_busy() || s.ours.step is .Accounts | .NewKey | .Show | .Leave && a.file == 0 && s.ours.about is .Some(_) { s.turn_ours(.Look) }
+    let now: bool = s.in_ours()
+    // On a phone that would bring the keyboard before anything has been read.
+    if now && !s.ours.shown && !s.touch && s.aim is .None && s.ours_missing() is .Some((at, _)) { s.aim = .Some(at) }
+    s.ours.shown = now
+}
+
+fn ours_id(name: str) -> ui.Id { ui.key("line").child("app").child("hold").child("panel").child("ours").child("in").child(name) }
+
+fn ours_blank_id(which: OursBlank) -> ui.Id { ours_id("My$which").child("box").child("field") }
+
+fn ours_secret_id(again: bool) -> ui.Id { ours_id(if again { "MyAgain" } else { "MyPassword" }).child("box").child("field") }
+
+/// The first field that something is wrong with, and what.
+fn State.ours_missing(s: State) -> Option<(ui.Id, str)> {
+    let (blanks, one, two): (Vec<OursBlank>, bool, bool) = s.ours_blanks()
+    if blanks.contains(.Server) {
+        let url: str = address_of(s.ours.server)
+        let r: Result<net.Address, net.Error> = try net.Address.parse(url)
+        if url == "" || r is .Err(_) { return .Some((ours_blank_id(.Server), "Write the address of the server, such as sync.example.com.")) }
+        if vault.refuses(url) is .Some(e) { return .Some((ours_blank_id(.Server), "${sentence(e.text())}.")) }
+        let login: Option<(str, str)> = try actions.devices_login(url, s.ours.user)
+        if login is .None { return .Some((ours_blank_id(.User), "Write your name on the server.")) }
+    }
+    if one && s.ours.password.is_empty() { return .Some((ours_secret_id(false), "Write the password.")) }
+    if two {
+        // The daemon looks at it too, and says so later.
+        if s.ours.password.letters() < 10 { return .Some((ours_secret_id(false), "${sentence(share.Error.PasswordShort.text())}.")) }
+        if !s.ours.password.same(s.ours.again) { return .Some((ours_secret_id(true), "The two passwords are not the same. Write the second one again.")) }
+    }
+    if blanks.contains(.Code) {
+        if s.ours.code.trim() == "" { return .Some((ours_blank_id(.Code), "Write the account code. A device that is signed in can show it.")) }
+        // A slip is found here, and no server hears of it.
+        let r: Result<share.Code, share.Error> = try share.Code.read(s.ours.code)
+        match move r {
+            .Ok(c) => c.wipe()
+            .Err(e) => return .Some((ours_blank_id(.Code), "${sentence(e.text())}."))
+        }
+    }
+    if blanks.contains(.Invitation) && s.ours.invitation.trim() == "" { return .Some((ours_blank_id(.Invitation), "Write the invitation that you got for the server.")) }
+    if blanks.contains(.Device) && s.ours_device().trim() == "" { return .Some((ours_blank_id(.Device), "Write what this device is called, so that you know it from the others.")) }
+    if blanks.contains(.Device) && s.ours_device().trim().len() > actions.LONGEST_DEVICE { return .Some((ours_blank_id(.Device), "Write a shorter name for this device.")) }
+    .None
+}
+
+/// The one button of this part of the page.
+priv fn State.ours_goes(mut s: State) {
+    if s.ours_busy() { return }
+    if s.ours_missing() is .Some((at, why)) {
+        s.ours.why = why
+        s.aim = .Some(at)
+        return
+    }
+    let a: actions.Devices = s.ours_now()
+    let login: Option<(str, str)> = try actions.devices_login(address_of(s.ours.server), s.ours.user)
+    let (url, user): (str, str) = if a.file > 0 { (a.url.clone(), a.user.clone()) } else { login ?? ("", "") }
+    let device: str = if a.file > 0 { a.device.clone() } else { s.ours_device().trim().clone() }
+    s.ours.why = ""
+    match s.ours.step {
+        .Make => {
+            s.ours.leaving = [s.ours.password.give(), s.ours.invitation.trim().clone()]
+            s.asks_ours(.Make { url, user, device })
+        }
+        .SignIn => {
+            s.ours.leaving = [s.ours.password.give(), s.ours.code.trim().clone()]
+            s.asks_ours(.SignIn { url, user, device })
+        }
+        .Out | .NewKey => {
+            s.ours.leaving = [s.ours.password.give()]
+            s.asks_ours(.NewKey { without: s.ours.out.clone() })
+        }
+        .Show => {
+            s.ours.leaving = [s.ours.password.give()]
+            s.asks_ours(.Check)
+        }
+        .Accounts => {
+            let all: Vec<Along> = s.ours_along()
+            let numbers: Vec<str> = ["${x.account}" for x in all if x.shared]
+            let secret: Vec<str> = ["${x.account}" for x in all if x.shared && x.password]
+            s.asks_ours(.Choose { accounts: std.text.join(numbers, " "), passwords: std.text.join(secret, " ") })
+        }
+        .Leave => s.asks_ours(.Leave)
+        .Look | .Code => {}
+    }
+    s.ours.again.wipe()
+}
+
+priv fn State.asks_ours(mut s: State, what: OursDo) { s.todo.push(.Ours { what: what.clone() }) }
+
+/// What goes with this errand, and the server and the name that it is kept under.
+fn State.ours_secrets(mut s: State, what: Do) -> Vec<str> { if what is .Ours { what: d } && d.words().len() > 0 { std.mem.replace(mut s.ours.leaving, []) } else { [] } }
+
+/// The server and the name that this is about.
+fn State.ours_home(s: State, what: OursDo) -> (str, str) { match what {
+    .Make { url, user, .. } | .SignIn { url, user, .. } => (url.clone(), user.clone()),
+    _ => (s.ours_now().url, s.ours_now().user),
+} }
+
+// What came of it.
+
+/// The daemon has said how it goes, after `what` or by itself.
+fn State.ours_are(mut s: State, about: actions.Devices, what: Option<OursDo>) {
+    let was: actions.Devices = s.ours_now()
+    s.ours.about = .Some(about.clone())
+    if what is .Some(d) {
+        if d.words().len() > 0 {
+            s.ours.asked = about.errands
+            s.ours.asker = s.ours.step
+            if d is .Make { .. } { s.ours.asker = .Make } else if d is .SignIn { .. } { s.ours.asker = .SignIn } else if d is .Check { s.ours.asker = .Show }
+        }
+        if d is .Choose { .. } {
+            s.ours.along = .None
+            let n: u64 = [x.account for x in about.accounts if x.shared].len()
+            s.ours.sent = if n > 0 { .Some((n, was.synced)) } else { .None }
+            if about.asked.len() > 0 { s.say_for("Your choice is kept. Nothing is shared before you have answered the question", 6000) } else { s.say("Your choice is kept") }
+            if s.ours.open && s.ours.step is .Accounts { s.turn_ours(.Look) }
+        }
+    }
+    // An errand that did not succeed leaves no account either, but then it is still known what was asked for.
+    if was.url != "" && about.url == "" {
+        s.ours.asked = 0
+        if was.file > 0 { s.say("This device is signed out") } else if s.ours.asker is .Make { s.say_for("Stopped. The server can have made the account already, so use the same name and the same password if you try again", 10_000) } else { s.say("Stopped") }
+        if s.ours.step is .Look | .Leave && s.ours.open { s.turn_ours(.Look) }
+    }
+    if s.ours.asked != 0 && about.errands != s.ours.asked { s.ours.asked = 0 }
+    if s.ours.asked != 0 && about.errand == "" { s.ours_ended(about) }
+    s.tell_of_questions(about)
+}
+
+/// What this window asked for with a password is over.
+priv fn State.ours_ended(mut s: State, about: actions.Devices) {
+    s.ours.asked = 0
+    let mine: bool = s.ours.open && s.ours.step == s.ours.asker
+    if about.trouble != "" {
+        let why: str = ours_advice(about.trouble)
+        if !mine { return s.say_for(why, 8000) }
+        s.ours.why = why
+        s.aim = .Some(ours_secret_id(false))
+        return
+    }
+    if s.ours.asker is .SignIn {
+        s.say_for("This device is signed in", 4000)
+        s.ours.is_new = true
+        if mine { s.turn_ours(.Look) }
+        return
+    }
+    if mine { return s.wants_code() }
+    s.ours.owed = true
+    s.say_for("There is an account code for you to keep. Press here to see it", 10_000)
+    s.note_does = .Some(.Ours { it: .Open { step: .Look } })
+}
+
+/// Shows the code, which was asked for with the password a moment ago.
+priv fn State.wants_code(mut s: State) {
+    let a: actions.Devices = s.ours_now()
+    let first: bool = s.ours.asker is .Make
+    s.turn_ours(.Code)
+    s.ours.owed = false
+    s.ours.after = if first { .Accounts } else { .Look }
+    s.asks_ours(.Code { url: a.url.clone(), user: a.user.clone(), file: a.file })
+}
+
+/// Takes the code from the task beside the window. It is wiped when the page goes on.
+fn State.sees_code(mut s: State, move code: str) {
+    if s.in_ours() && s.ours.step is .Code { s.ours.seen = code.clone() }
+    std.text.zeroize(mut code)
+}
+
+/// Says once that something waits for an answer.
+priv fn State.tell_of_questions(mut s: State, about: actions.Devices) {
+    let newest: i64 = 0
+    for q in about.asked { newest = std.num.max(newest, q.id) }
+    if newest <= s.ours.told { return }
+    s.ours.told = newest
+    if s.ours.open { return }
+    s.say_for("There is a question about your devices. Press here to see it", 10_000)
+    s.note_does = .Some(.Ours { it: .Open { step: .Look } })
+}
+
+fn State.not_ours(mut s: State, what: OursDo, unsure: bool, why: str) {
+    // The owner has done what there was to do. When the daemon did not hear it, it reminds the owner once more, another day.
+    if what is .Saw { .. } | .News { return }
+    s.look()
+    let says: str = if unsure { "The connection was lost, so it is not known whether that was done. Look at it here in a moment." } else if what is .Code { "It is done, but the code cannot be shown now. ${ended(sentence(why))} Press \"See the code\" to try again." } else { ours_advice(why) }
+    if !s.ours.open { return s.say_for(says, 8000) }
+    if what is .Code { s.turn_ours(.Look) }
+    s.ours.why = says
+}
+
+/// One step of a script in `MAIL_PLAY`, for pictures: "make", "go", "server=http://127.0.0.1:9000", "yes=1". No password, code or invitation is taken from there.
+fn ours_step(w: str) -> Option<OursAct> {
+    let at: u64 = w.find("=") ?? w.len()
+    let text: str = if at < w.len() { w[at + 1..w.len()].clone().replace("_", " ") } else { "" }
+    let word: str = w[0..at].clone()
+    let number: i64 = std.num.parse_i64(text) ?? 0
+    match word {
+        "look" => .Some(.Open { step: .Look }),
+        "make" => .Some(.Open { step: .Make }),
+        "signin" => .Some(.Open { step: .SignIn }),
+        "accounts" => .Some(.Turn { step: .Accounts }),
+        "show" => .Some(.Turn { step: .Show }),
+        "newkey" => .Some(.Turn { step: .NewKey }),
+        "leave" => .Some(.Turn { step: .Leave }),
+        "out" => .Some(.Out { mark: text }),
+        "server" => .Some(.Fill { which: .Server, text }),
+        "user" => .Some(.Fill { which: .User, text }),
+        "device" => .Some(.Fill { which: .Device, text }),
+        "go" => .Some(.Go),
+        "kept" => .Some(.Kept),
+        "all" => .Some(.AllAccounts),
+        "yes" => .Some(.Answer { question: number, yes: true }),
+        "no" => .Some(.Answer { question: number, yes: false }),
+        _ => .None,
+    }
+}
