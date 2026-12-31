@@ -81,13 +81,18 @@ priv fn note_move(mut s: Store, id: i64, old: Vec<i64>, new: Vec<i64>) needs { s
         if parsed is .Ok(m) { note_written_to(mut s, row.account, m, row.date)? }
     } else if role == "junk" {
         let _ = run(mut s, "DELETE FROM people WHERE account = ? AND address = ? AND wrote = 0", [num(row.account), txt(row.address.lower())])?
+        // Somebody that the owner has written to stays. Below zero it says that they have not written since the owner called it junk.
+        let _ = each(mut s, "UPDATE people SET got = -abs(got) WHERE id = ?", "SELECT id FROM people WHERE account = ? AND address = ?", [num(row.account), txt(row.address.lower())])?
     } else if role == "" { note_sender(mut s, row.account, core.Address { name: row.sender, addr: row.address }, row.date)? }
 }
+
+/// The name with an address, as it is remembered.
+fn name_of(a: core.Address) -> str { a.name[0..a.name.floor_char_boundary(LONGEST_PERSON)].trim().clone() }
 
 priv fn note_person(mut s: Store, account: i64, a: core.Address, wrote: i64, got: i64) needs { std.sys.Fs } fails { Error } {
     if a.addr.len() > LONGEST_ADDRESS || !core.is_one_address(a.addr) { return }
     let address: str = a.addr.lower()
-    let name: str = a.name[0..a.name.floor_char_boundary(LONGEST_PERSON)].trim().clone()
+    let name: str = name_of(a)
     let r: bsqlite.RowSet = rows(mut s, "SELECT id, name, wrote, got FROM people WHERE account = ? AND address = ?", [num(account), txt(address)])?
     if r.len() == 0 {
         let own: bsqlite.RowSet = rows(mut s, "SELECT address FROM accounts WHERE id = ?", [num(account)])?
@@ -101,7 +106,7 @@ priv fn note_person(mut s: Store, account: i64, a: core.Address, wrote: i64, got
     let newest: bool = if wrote > 0 { wrote >= had_wrote || before.len() == 0 } else { had_wrote == 0 && (got >= had_got || before.len() == 0) }
     let now: str = if name.len() > 0 && newest { name } else { before.clone() }
     if now == before && wrote <= had_wrote && got <= had_got { return }
-    let _ = run(mut s, "UPDATE people SET name = ?, find = ?, wrote = ?, got = ? WHERE id = ?", [txt(now), txt(findable(now, address)), num(std.num.max(wrote, had_wrote)), num(std.num.max(got, had_got)), num(id)])?
+    let _ = run(mut s, "UPDATE people SET name = ?, find = ?, wrote = ?, got = ? WHERE id = ?", [txt(now), txt(findable(now, address)), num(std.num.max(wrote, had_wrote)), num(if got > 0 { std.num.max(got, had_got) } else { had_got }), num(id)])?
 }
 
 /// Notes everybody in the mail that is here already, oldest first. Only sent mail has to be read again for it.
@@ -134,10 +139,10 @@ priv const OFTEN: u64 = 3
 priv const MOST_COUNTED: u64 = 200
 
 /// Whether the owner has sent several messages to `address`.
-pub fn Store.writes_often(mut s: Store, accounts: Vec<i64>, address: str) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn Store.writes_often(mut s: Store, accounts: Vec<i64>, address: str, all: bool = true) -> bool needs { std.sys.Fs } fails { Error } {
     let words: Vec<str> = core.words_of(address)
     if words.len() == 0 || accounts.len() == 0 { return false }
-    let q: core.Query = core.Query { terms: [core.Term { field: .To, words, prefix: false }], attachment: false, unread: .None, after: .None, before: .None, account: "" }
+    let q: core.Query = core.Query { terms: [core.Term { field: .To, words, prefix: false }], attachment: false, unread: .None, after: .None, before: .None, account: "", all }
     let ids: Vec<i64> = s.search_ids(q, accounts)?
     let n: u64 = 0
     for i in 0..std.num.min(ids.len(), MOST_COUNTED) {
@@ -148,33 +153,69 @@ pub fn Store.writes_often(mut s: Store, accounts: Vec<i64>, address: str) -> boo
 }
 
 /// The account that the owner often writes to somebody from, when it is not `account` and the owner has never written to them from there.
-pub fn Store.usual_account(mut s: Store, account: i64, accounts: Vec<i64>, address: str) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+pub fn Store.usual_account(mut s: Store, account: i64, accounts: Vec<i64>, address: str, all: bool = true) -> Option<i64> needs { std.sys.Fs } fails { Error } {
     let r: bsqlite.RowSet = rows(mut s, "SELECT account FROM people WHERE address = ? AND wrote > 0 ORDER BY wrote DESC", [txt(address.lower())])?
-    let all: Vec<i64> = [int(r, i, 0) for i in 0..r.len()]
-    if all.contains(account) { return .None }
-    for a in all { if accounts.contains(a) && s.writes_often([a], address)? { return .Some(a) } }
+    let known: Vec<i64> = [int(r, i, 0) for i in 0..r.len()]
+    if !all {
+        // By the messages that show it, the newest first.
+        let shown: Vec<(i64, i64)> = []
+        for a in known { if s.newest_to(address.lower(), [a]) is .Some((id, _)) { shown.push((id, a)) } }
+        shown.sort_by { a, b => b.0.cmp(a.0) }
+        known = [a for (_, a) in shown]
+    }
+    if known.contains(account) { return .None }
+    for a in known { if accounts.contains(a) && s.writes_often([a], address, all)? { return .Some(a) } }
     .None
 }
 
+/// When somebody last wrote, for the owner: also when that was called junk.
+fn heard_at(got: i64) -> i64 { if got < 0 { -got } else { got } }
+
+/// Whether the owner wrote to `p` later than to `o`, or heard from them later when it is the same.
+priv fn Person.is_before(p: Person, o: Person) -> bool { p.wrote > o.wrote || p.wrote == o.wrote && p.got > o.got }
+
 /// The people whose name or address has words that start with those in `typed`. First those the owner wrote to, the latest
 /// first, and then those who only wrote. Somebody who is known in several accounts is there once.
-pub fn Store.people(mut s: Store, accounts: Vec<i64>, typed: str, limit: u64) -> Vec<Person> needs { std.sys.Fs } fails { Error } {
+pub fn Store.people(mut s: Store, accounts: Vec<i64>, typed: str, limit: u64, all: bool = true) -> Vec<Person> needs { std.sys.Fs } fails { Error } {
     let out: Vec<Person> = []
     let words: Vec<(str, bool)> = wanted_words(typed)
     if words.len() == 0 || accounts.len() == 0 || limit == 0 { return out }
-    let sql: str = "SELECT address, name, wrote, got FROM people WHERE account IN (${std.text.join(["?" for _ in accounts], ", ")})"
+    let sql: str = "SELECT address, name, wrote, got, account FROM people WHERE account IN (${std.text.join(["?" for _ in accounts], ", ")})"
     let given: Vec<bsqlite.OwnedVal> = [num(a) for a in accounts]
+    // The names here are those that the owner uses. For somebody else, the messages say what the name is of those that the owner wrote to.
+    sql.push(if all { " AND (1" } else { " AND (wrote > 0 OR 1" })
     for (w, anywhere) in words {
         sql.push(if anywhere { " AND (instr(find, ?) > 0 OR instr(find, ?) > 0)" } else { " AND instr(find, ?) > 0" })
         given.push(txt(" $w"))
         if anywhere { given.push(txt(" @$w")) }
     }
-    let r: bsqlite.RowSet = rows(mut s, "$sql ORDER BY wrote DESC, got DESC, id LIMIT ${limit * accounts.len()}", given)?
+    sql.push(")")
+    let r: bsqlite.RowSet = rows(mut s, "$sql ORDER BY wrote DESC, got DESC, id${if all { " LIMIT ${limit * accounts.len()}" } else { "" }}", given)?
     let done: Set<str> = Set.new()
     for i in 0..r.len() {
-        if out.len() == limit { break }
-        let p: Person = Person { address: text(r, i, 0), name: text(r, i, 1), wrote: int(r, i, 2), got: int(r, i, 3) }
-        if done.insert(p.address.clone()) { out.push(p) }
+        if out.len() == limit && all { break }
+        let p: Person = Person { address: text(r, i, 0), name: text(r, i, 1), wrote: int(r, i, 2), got: if all { heard_at(int(r, i, 3)) } else { std.num.max(int(r, i, 3), 0) } }
+        if all {
+            if done.insert(p.address.clone()) { out.push(p) }
+            continue
+        }
+        // What the messages show is never later than this, so nobody that comes now is before those that are there.
+        if out.len() == limit && out[limit - 1].is_before(p) { break }
+        let .Some(shown) = s.as_shown(p, int(r, i, 4))? else { continue }
+        // They can have another name there.
+        if !shown.matches(typed) { continue }
+        if out.view_of().any({ o => o.address == shown.address && !shown.is_before(o) }) { continue }
+        out.retain { o => o.address != shown.address }
+        out.push(shown)
+        out.sort_by { a, b => if a.is_before(b) { .Less } else if b.is_before(a) { .Greater } else { a.address.cmp(b.address) } }
+        if out.len() > limit { let _ = try out.pop() }
     }
     out
+}
+
+/// Whether somebody is known in these accounts by what the messages show.
+pub fn Store.is_shown(mut s: Store, address: str, accounts: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
+    let a: str = address.lower()
+    for of in accounts { if ints(mut s, "SELECT id FROM people WHERE account = ? AND address = ? AND got > 0", [num(of), txt(a)])?.len() > 0 { return true } }
+    s.newest_to(a, accounts) is .Some(_)
 }
