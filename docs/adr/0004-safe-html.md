@@ -154,7 +154,8 @@ the action `fetch-message-pictures`: only by `https`, without cookies or where t
 MiB together. All are asked for at once, so that a sender cannot see how far somebody has read. They are in memory only, and `get-message-pictures` gives them. No agent has either.
 
 **In the browser.** `Open in browser` writes the same HTML to one file beside the store that only this user can read, with a policy that allows no script and fetches nothing. It has the
-pictures that came with the message, and never those on other computers. The next one takes its place.
+pictures that came with the message, and never those on other computers. The next one takes its place. It has at most 48 MiB with its pictures: those that there is no room for
+are left out, and the line at the bottom of the window says so.
 
 ## How it is asked for
 
