@@ -52,9 +52,9 @@ priv struct Piece { id: i64, low: i64, high: i64, messages: i64, bytes: i64, gon
 priv struct Split { piece: i64, low: i64, high: i64 }
 
 /// The index while it is open. `todo` has what is not in it, the newest last, and `taken` what somebody reads now, with its account. `shares` says which
-/// message a row below zero is a share of, `half` which message has only some of its shares yet, `split` which pieces have any,
+/// message a row below zero is a share of, `half` which message has only some of its shares yet, `has` how many messages are in it, or -1 when they have to be counted, `split` which pieces have any,
 /// and `again` what is in it without all of its files, because nobody could read them then.
-priv linear struct Deep { db: bsqlite.Database, path: str, pieces: Vec<Piece>, todo: Vec<(i64, i64)>, missed: Map<i64, i64>, waits: Map<i64, i64>, taken: Map<i64, i64>, shares: Map<i64, i64>, split: Vec<Split>, again: Vec<(i64, i64)>, half: i64 = 0, full: i64 = PIECE_BYTES, most: u64 = std.u64.MAX }
+priv linear struct Deep { db: bsqlite.Database, path: str, pieces: Vec<Piece>, todo: Vec<(i64, i64)>, missed: Map<i64, i64>, waits: Map<i64, i64>, taken: Map<i64, i64>, shares: Map<i64, i64>, split: Vec<Split>, again: Vec<(i64, i64)>, half: i64 = 0, has: i64 = -1, full: i64 = PIECE_BYTES, most: u64 = std.u64.MAX }
 
 /// What the store tells its index, when there is one: messages that came, with their accounts, and those that went. `why` is what went wrong when it was closed or
 /// lost, `too_much` that a question found more than the engine can keep, and `damaged` that it was taken away because it was damaged.
@@ -309,11 +309,13 @@ priv fn Deep.drop_shares(mut d: Deep, id: i64, counted: bool = true) needs { std
 }
 
 priv fn Deep.script(mut d: Deep, sql: str) needs { std.sys.Fs } fails { Error } {
+    d.has = -1
     let r: Result<bsqlite.Outcome, bsqlite.Error> = try d.db.exec(sql)
     if r is .Err(e) { fail from_deep(e) }
 }
 
 priv fn Deep.run(mut d: Deep, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    d.has = -1
     let r: Result<i64, bsqlite.Error> = try d.db.exec_params(sql, params)
     if r is .Err(e) { fail from_deep(e) }
 }
@@ -817,62 +819,69 @@ priv fn column_of(t: core.Term, piece: i64) -> str { match t.field { .Any => "p$
 
 priv fn phrase_of(words: Vec<str>, prefix: bool) -> bsqlite.OwnedVal { txt("\"${std.text.join(words, " ")}\"${if prefix { "*" } else { "" }}") }
 
-/// How many messages are in the index with all of their words, counted in its file now, or -1 when there is no index. It goes with every answer that the
-/// process gives, see [[Store.knows]].
+/// How many messages are in the index with all of their words, or -1 when there is no index. They are counted in its file when it was opened and after
+/// every change. It goes with every answer that the process gives, see [[Store.knows]].
 pub fn Store.index_has(mut s: Store) -> i64 needs { std.sys.Fs } {
     // What was said to have gone is taken out first.
     s.settle_search()
     s.with_deep({ mut s, mut d => try {
         let _ = s
         // One is there when all of its words are, also when they are in several shares.
-        let r: bsqlite.RowSet = d.rows("SELECT COUNT(*) FROM done", [])?
-        int(r, 0, 0)
+        if d.has < 0 { d.has = int(d.rows("SELECT COUNT(*) FROM done", [])?, 0, 0) }
+        d.has
     } }) ?? -1
 }
 
-/// Whether one of these words stands in a file of this message.
-pub fn Store.is_in_file(mut s: Store, id: i64, q: core.Query) -> bool needs { std.sys.Fs } {
-    if s.has_apart() { return s.apart_in_file(id, q) }
-    s.with_deep({ mut s, mut d => try {
-        let _ = s
-        let was: bsqlite.RowSet = d.rows("SELECT piece FROM done WHERE id = ?", [num(id)])?
-        let any: bool = false
-        // Where it is, or where its shares are.
-        let places: Vec<(i64, i64, i64)> = if was.len() > 0 && int(was, 0, 0) > 0 { [(int(was, 0, 0), id, id)] } else { [] }
-        if places.len() == 0 {
-            // They follow each other, so each piece is asked once.
-            let r: bsqlite.RowSet = d.rows("SELECT piece, min(id), max(id) FROM shares WHERE message = ? GROUP BY piece", [num(id)])?
-            for i in 0..r.len() { places.push((int(r, i, 0), int(r, i, 1), int(r, i, 2))) }
-        }
-        for (piece, low, high) in places { for t in q.terms {
-            if t.out || !(t.field is .Any) { continue }
-            let ways: Vec<Vec<str>> = core.other_ways(t.words)
-            ways.push(t.words.clone())
-            for w in ways { if !any && d.finds("SELECT rowid FROM p$piece WHERE files MATCH ? AND rowid >= ? AND rowid <= ? LIMIT 1", [phrase_of(w, t.prefix && !is_short_term(t)), num(low), num(high)])?.len() > 0 { any = true } }
-        } }
-        any
-    } }) ?? false
+/// Those of these messages that have one of the words in a file. All of them are asked for at once, because the index can be in another process.
+pub fn Store.with_words_in_files(mut s: Store, ids: Vec<i64>, q: core.Query) -> Vec<i64> needs { std.sys.Fs } {
+    let terms: Vec<core.Term> = [t.clone() for t in q.terms if !t.out && t.field is .Any]
+    if ids.len() == 0 || terms.len() == 0 { return [] }
+    if s.has_apart() { s.apart_in_files(ids, terms) } else { s.found_inside(terms, ids) }
 }
 
-/// The messages with one of these in a file, newest first. One or two letters are looked for as a whole word: nearly every file
-/// has a word that begins with them.
-fn Store.found_inside(mut s: Store, terms: Vec<core.Term>) -> Vec<i64> needs { std.sys.Fs } {
+/// Those of these messages that have one of the terms in a file, newest first. Only the pieces that the messages are in are looked through. One or two
+/// letters are looked for as a whole word: nearly every file has a word that begins with them.
+fn Store.found_inside(mut s: Store, terms: Vec<core.Term>, ids: Vec<i64>) -> Vec<i64> needs { std.sys.Fs } {
     s.with_deep({ mut s, mut d => try {
         let _ = s
+        // For each piece the first row and the last. Those below zero are on their own.
+        let places: Vec<(i64, i64, i64)> = []
+        for id in ids {
+            let was: bsqlite.RowSet = d.rows("SELECT piece FROM done WHERE id = ?", [num(id)])?
+            if was.len() > 0 && int(was, 0, 0) > 0 {
+                widen(mut places, int(was, 0, 0), id, id)
+                continue
+            }
+            let r: bsqlite.RowSet = d.rows("SELECT piece, min(id), max(id) FROM shares WHERE message = ? GROUP BY piece", [num(id)])?
+            for i in 0..r.len() { widen(mut places, int(r, i, 0), int(r, i, 1), int(r, i, 2)) }
+        }
         let out: Vec<i64> = []
-        for p in d.pieces.clone() { if p.messages > 0 { for t in terms {
+        for (piece, low, high) in places { for t in terms {
             let ways: Vec<Vec<str>> = core.other_ways(t.words)
             ways.push(t.words.clone())
             for w in ways {
-                let r: bsqlite.RowSet = d.finds("SELECT rowid FROM p${p.id} WHERE files MATCH ?", [phrase_of(w, t.prefix && !is_short_term(t))])?
+                let r: bsqlite.RowSet = d.finds("SELECT rowid FROM p$piece WHERE files MATCH ? AND rowid >= ? AND rowid <= ?", [phrase_of(w, t.prefix && !is_short_term(t)), num(low), num(high)])?
                 for i in 0..r.len() {
                     let at: i64 = int(r, i, 0)
-                    if at >= 0 { out.push(at) } else if d.shares.get_cloned(at) is .Some(id) { out.push(id) }
+                    let id: i64 = if at >= 0 { at } else { d.shares.get_cloned(at) ?? 0 }
+                    if ids.contains(id) { out.push(id) }
                 }
             }
-        } } }
+        } }
         out.sort_by { a, b => b.cmp(a) }
         out.dedup()
         out
     } }) ?? []
+}
+
+/// Has these rows be among those that are looked at in a piece.
+priv fn widen(mut places: Vec<(i64, i64, i64)>, piece: i64, low: i64, high: i64) {
+    for i in 0..places.len() {
+        let (p, a, b): (i64, i64, i64) = places[i]
+        if p == piece && (a < 0) == (low < 0) {
+            places[i] = (p, std.num.min(a, low), std.num.max(b, high))
+            return
+        }
+    }
+    places.push((piece, low, high))
 }
