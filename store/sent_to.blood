@@ -18,7 +18,7 @@ priv const REMEMBERED: u64 = 2000
 pub const NOBODY_NAMED: str = "Nobody named"
 
 /// The folders that have what the owner wrote.
-priv fn own_folders(mut s: Store) -> Vec<i64> needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT id FROM folders WHERE role IN ('sent', 'drafts')", [])? }
+fn own_folders(mut s: Store) -> Vec<i64> needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT id FROM folders WHERE role IN ('sent', 'drafts')", [])? }
 
 /// Whether all of these folders have what the owner wrote.
 priv fn are_own(mut s: Store, folders: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
@@ -27,27 +27,35 @@ priv fn are_own(mut s: Store, folders: Vec<i64>) -> bool needs { std.sys.Fs } fa
     folders.view_of().all({ f => own.contains(f) })
 }
 
-/// Who a message was written to, in a few words, or nothing when it does not say.
-fn Store.written_to(mut s: Store, id: i64) -> str needs { std.sys.Fs } fails { Error } {
+/// Who a message was written to, in a few words, or nothing when it does not say, and whether To or Cc says it.
+fn Store.written_to(mut s: Store, id: i64) -> (str, bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(m) = s.start_of(id)? else { return ("", true) }
+    named_in(m)
+}
+
+/// The start of a message, which has its recipients.
+fn Store.start_of(mut s: Store, id: i64) -> Option<core.Message> needs { std.sys.Fs } fails { Error } {
     let r: bsqlite.RowSet = rows(mut s, "SELECT substr(data, 1, $START_OF_MAIL) FROM raw WHERE id = ?", [num(id)])?
-    let .Some(v) = r.cell(0, 0) else { return "" }
-    let .Some(b) = v.as_blob() else { return "" }
-    let parsed: Result<core.Message, core.TooLarge> = try core.parse(b.to_vec())
-    let .Ok(m) = parsed else { return "" }
+    let .Some(v) = r.cell(0, 0) else { return .None }
+    let .Some(b) = v.as_blob() else { return .None }
+    try core.parse(b.to_vec())
+}
+
+priv fn named_in(m: core.Message) -> (str, bool) {
     // Somebody can have only a copy, seen or not.
-    let shown: core.Message = m.clone()
-    if shown.to.len() == 0 { shown.to = m.cc.clone() }
-    if shown.to.len() == 0 { shown.to = m.bcc.clone() }
-    let words: str = whom(shown)
-    if words.len() == 0 { NOBODY_NAMED.clone() } else { words }
+    let words: str = whom(if m.to.len() > 0 { m.to } else if m.cc.len() > 0 { m.cc } else { m.bcc })
+    (if words.len() == 0 { NOBODY_NAMED.clone() } else { words }, m.to.len() + m.cc.len() > 0 || m.bcc.len() == 0)
 }
 
 /// Forgets who messages went to, because the numbers of those that are gone can be given to others.
-fn Store.forget_told(mut s: Store) { s.whom = Map.new() }
+fn Store.forget_told(mut s: Store) {
+    s.whom = Map.new()
+    s.forget_heads()
+}
 
 /// What is remembered of the lines of this list. The rest goes when there is no more room.
-priv fn kept(mut s: Store, list: Vec<ThreadRow>) -> Map<i64, (i64, str)> {
-    let out: Map<i64, (i64, str)> = Map.new()
+priv fn kept(mut s: Store, list: Vec<ThreadRow>) -> Map<i64, (i64, str, bool)> {
+    let out: Map<i64, (i64, str, bool)> = Map.new()
     for row in list { if s.whom.get_cloned(row.newest.id) is .Some(k) { let _ = out.insert(row.newest.id, k) } }
     out
 }
@@ -61,6 +69,8 @@ priv fn say_in(mut s: Store, mut list: Vec<ThreadRow>, own: Vec<bool>, alone: bo
         let (id, size): (i64, i64) = (list[i].newest.id, list[i].newest.size)
         if s.whom.get_cloned(id) is .Some(k) && k.0 == size {
             list[i].to = k.1.clone()
+            list[i].usual = k.2
+            list[i].unsaid = false
             continue
         }
         if fresh == NEW_AT_A_TIME || bytes + size > READ_AT_A_TIME && !(alone && fresh == 0) {
@@ -69,11 +79,30 @@ priv fn say_in(mut s: Store, mut list: Vec<ThreadRow>, own: Vec<bool>, alone: bo
         }
         fresh += 1
         bytes += size
-        let words: str = s.written_to(id)?
-        if s.whom.len() >= REMEMBERED { s.whom = kept(mut s, list) }
-        let _ = s.whom.insert(id, (size, words.clone()))
-        list[i].to = words
+        let (words, usual): (str, bool) = s.written_to(id)?
+        remember(mut s, mut list, i, words, usual)
     }
+}
+
+priv fn remember(mut s: Store, mut list: Vec<ThreadRow>, i: u64, words: str, usual: bool) {
+    if s.whom.len() >= REMEMBERED { s.whom = kept(mut s, list) }
+    let _ = s.whom.insert(list[i].newest.id, (list[i].newest.size, words.clone(), usual))
+    list[i].to = words.clone()
+    list[i].usual = usual
+    list[i].unsaid = false
+}
+
+/// Says who the message in this line went to, from the message itself, when somebody has read it for something else.
+pub fn Store.say_from(mut s: Store, mut list: Vec<ThreadRow>, i: u64, m: core.Message) {
+    if !list[i].unsaid { return }
+    let (words, usual): (str, bool) = named_in(m)
+    remember(mut s, mut list, i, words, usual)
+}
+
+/// Reads who the rest of them went to, as many as a list reads at a time.
+pub fn Store.say_rest(mut s: Store, mut list: Vec<ThreadRow>) needs { std.sys.Fs } fails { Error } {
+    let left: Vec<bool> = [t.unsaid for t in list]
+    say_in(mut s, mut list, left)?
 }
 
 /// Who these messages were written to, as a line says it. Those that are too many to read at a time are left out, and can be asked about again. One
@@ -98,14 +127,16 @@ priv fn say_to(mut s: Store, folders: Vec<i64>, mut list: Vec<ThreadRow>) needs 
     say_in(mut s, mut list, own)?
 }
 
-/// The same for what was found, where the folders are not the same for all of it.
-priv fn say_to_found(mut s: Store, mut list: Vec<ThreadRow>) needs { std.sys.Fs } fails { Error } {
-    let own: Vec<bool> = []
+/// The same for what was found, where the folders are not the same for all of it. With `later` they are only marked.
+priv fn say_to_found(mut s: Store, mut list: Vec<ThreadRow>, later: bool) needs { std.sys.Fs } fails { Error } {
+    if list.len() == 0 { return }
+    // A label of the owner's can be on it too.
     let mine: Vec<i64> = own_folders(mut s)?
-    for i in 0..list.len() {
-        let folders: Vec<i64> = s.folders_of(list[i].newest.id)?
-        // A label of the owner's can be on it too.
+    let own: Vec<bool> = []
+    // One message at a time, because this engine reads the whole table for `message IN (...)`.
+    for t in list {
+        let folders: Vec<i64> = s.folders_of(t.newest.id)?
         own.push(folders.view_of().any({ f => mine.contains(f) }))
     }
-    say_in(mut s, mut list, own)?
+    if later { for i in 0..list.len() { list[i].unsaid = own[i] } } else { say_in(mut s, mut list, own)? }
 }

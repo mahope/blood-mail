@@ -1,6 +1,6 @@
 namespace store
 
-// Folders and stars in a search, and what a search could not look through.
+// Folders, labels and stars in a search, and what a search could not look through.
 
 /// What programs call the bin and spam, in small letters. Some servers do not say which folder it is. This is only for finding: nothing is ever
 /// deleted, or taken for deleted, because of a name.
@@ -54,6 +54,46 @@ fn in_folders(mut s: Store, w: core.InFolder, accounts: Vec<i64>, from: i64, to:
     out
 }
 
+/// A name of a label as it is compared: as a person sees it, in small letters, and without quotes, which a search cannot have in a name.
+priv fn label_name(name: str) -> str {
+    let bare: str = core.without_hidden(core.compose(name)).replace("\"", "")
+    bare.trim().lower()
+}
+
+/// The labels in these accounts that a search means: each with whether it is a folder, which it is where folders are labels, and its number.
+/// Those that are called exactly that, and when none is, those whose last part is.
+priv fn labels_meant(mut s: Store, w: core.InFolder, accounts: Vec<i64>) -> Vec<(bool, i64)> needs { std.sys.Fs } fails { Error } {
+    let all: Vec<(bool, i64, str)> = []
+    for a in s.accounts()? {
+        if !accounts.contains(a.id) { continue }
+        if s.has_labels(a.id)? { for f in s.folders(.Some(a.id))? { if is_label(f.role) { all.push((true, f.id, label_name(f.name))) } } }
+        let r: bsqlite.RowSet = rows(mut s, "SELECT id, name FROM labels WHERE account = ?", [num(a.id)])?
+        for i in 0..r.len() { all.push((false, int(r, i, 0), label_name(text(r, i, 1)))) }
+    }
+    let whole: Vec<(bool, i64)> = [(folder, id) for (folder, id, name) in all if name == w.name]
+    if whole.len() > 0 { return whole }
+    [(folder, id) for (folder, id, name) in all if name.ends_with("/${w.name}")]
+}
+
+pub fn Store.has_label(mut s: Store, w: core.InFolder, accounts: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
+    labels_meant(mut s, w, accounts)?.len() > 0
+}
+
+/// The messages in `from..to` with one of the labels that are called so, newest first.
+fn with_labels_called(mut s: Store, w: core.InFolder, accounts: Vec<i64>, from: i64, to: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<i64> = []
+    let labels: Vec<(bool, i64)> = labels_meant(mut s, w, accounts)?
+    for (folder, id) in labels {
+        let sql: str = if folder { "SELECT message FROM placed WHERE folder = ? AND message >= ? AND message < ? ORDER BY message DESC" } else { "SELECT message FROM labelled WHERE label = ? AND message >= ? AND message < ? ORDER BY message DESC" }
+        out.append_copy(ints(mut s, sql, [num(id), num(from), num(to)])?)
+    }
+    if labels.len() > 1 {
+        out.sort_by { a, b => b.cmp(a) }
+        out.dedup()
+    }
+    out
+}
+
 fn starred(mut s: Store, from: i64, to: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
     ints(mut s, "SELECT id FROM messages WHERE flagged = 1 AND id >= ? AND id < ? ORDER BY id DESC", [num(from), num(to)])?
 }
@@ -83,16 +123,18 @@ pub struct Reach {
     pub looking: bool = false
     /// So much fits a word that long texts and files were not looked through for it. The same search finds no more later, and a longer word can.
     pub much: bool = false
+    /// There was more to look at than one search reads.
+    pub partly: bool = false
 }
 
 /// Whether everything there is was looked through.
-pub fn Reach.is_all(r: Reach) -> bool { r.to_fetch == 0 && r.left_out == 0 && !r.unknown && r.stuck == 0 && r.to_read == 0 && r.closed == 0 && !r.shallow && !r.looking && !r.much }
+pub fn Reach.is_all(r: Reach) -> bool { r.to_fetch == 0 && r.left_out == 0 && !r.unknown && r.stuck == 0 && r.to_read == 0 && r.closed == 0 && !r.shallow && !r.looking && !r.much && !r.partly }
 
 /// Whether it is more than folders that were left out as the owner asked. Those are said where nothing was found, and not at every search.
 pub fn Reach.is_short(r: Reach) -> bool { (Reach { guessed: [], ..r.clone() }).text().len() > 0 }
 
 /// Whether some of it comes by itself, so that the same search can find more in a while.
-pub fn Reach.is_growing(r: Reach) -> bool { r.to_fetch > 0 || r.unknown || r.stuck > 0 || r.to_read > 0 || r.shallow || r.looking }
+pub fn Reach.is_growing(r: Reach) -> bool { r.to_fetch > 0 || r.unknown || r.stuck > 0 || r.to_read > 0 || r.shallow || r.looking || r.partly }
 
 /// "312 messages are not here yet", for a person. Nothing when everything was looked through.
 pub fn Reach.text(r: Reach) -> str {
@@ -102,6 +144,7 @@ pub fn Reach.text(r: Reach) -> str {
         out.push("${thousands(r.to_fetch)} ${if r.to_fetch == 1 { "message is" } else { "messages are" }} not here yet${if r.unknown { ", and there can be more" } else { "" }}")
     } else if r.unknown { out.push("Not all mail is here yet") }
     if r.left_out > 0 { out.push("${thousands(r.left_out)} could not be read") }
+    if r.partly { out.push("Not all mail was looked through for this. Search again to go on") }
     if r.shallow { out.push("The end of long texts and the words in files are not looked through now") }
     if r.much { out.push("Too many long texts and files fit to look through them all, so write more of the word") }
     if r.to_read > 0 { out.push("The files and long texts of ${thousands(r.to_read)} ${if r.to_read == 1 { "message" } else { "messages" }} are not read yet") }
@@ -125,7 +168,7 @@ pub fn Store.looks_deep(s: Store) -> bool { s.told.expected }
 pub fn Store.reach(mut s: Store, q: core.Query, accounts: Vec<i64>) -> Reach needs { std.sys.Fs } fails { Error } {
     // What a search without words looks at is in the store for every message.
     let (to_read, closed): (i64, i64) = if q.terms.len() > 0 { s.unread_words(accounts) } else { (0, 0) }
-    let out: Reach = Reach { to_read, closed, shallow: s.told.expected && (!s.told.on || s.has_apart() && !s.is_apart()) && q.terms.len() > 0, looking: (s.lacks_answers() || s.had_part() && to_read == 0) && q.terms.len() > 0, much: s.had_too_much() && q.terms.len() > 0 }
+    let out: Reach = Reach { to_read, closed, shallow: s.told.expected && (!s.told.on || s.has_apart() && !s.is_apart()) && q.terms.len() > 0, looking: (s.lacks_answers() || s.had_part() && to_read == 0) && q.terms.len() > 0, much: s.had_too_much() && q.terms.len() > 0, partly: s.has_unread(q, accounts)? }
     for f in q.within { if f.out && !s.has_folder(f, accounts)? { out.no_folder.push(f.name.clone()) } }
     for f in q.within { if f.out { for name in guessed_from(mut s, f, accounts)? { if !out.guessed.contains(name) { out.guessed.push(name.clone()) } } } }
     for v in s.servers()? {
@@ -150,6 +193,8 @@ pub fn Store.find_drafts(mut s: Store, q: core.Query, accounts: Vec<i64>, most: 
     // They are read already, are in no other folder, and nobody marks them.
     if q.unread is .Some(true) || q.starred is .Some(true) || q.kind is .Some(_) || q.larger is .Some(_) || q.smaller is .Some(_) { return [] }
     if q.within.view_of().any({ f => (f.role() == "drafts") == f.out }) { return [] }
+    // Nothing that is written here has a label.
+    if q.labelled.view_of().any({ l => !l.out }) { return [] }
     let out: Vec<Draft> = []
     let any_way: bool = s.told.expected
     for d in s.drafts(.Some(accounts.clone()))? {
