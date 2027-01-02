@@ -1,7 +1,9 @@
 # 30. A second index beside the store, for all of the text and the files
 
-Date: 2026-12-30. Status: accepted, and not switched on yet. `daemon.READS_ALL` is `false`, so no file is made and nothing is read for it. A search
-looks through what the store has, as in 0.1.8. The store is the same with and without it, so it can be switched on without a new format.
+Date: 2026-12-30. Status: accepted, and off until the owner switches it on, also while the program runs. Off, no file is made and nothing is read
+for it, and a search looks through what the store has, as in 0.1.8. Switched off again, the process is stopped, searches are as before at once, and the
+files are removed. The store is the same with and without it. What the owner chose is one row in a table that was there (`store/depth.blood`), because a
+new table is a new format, which the versions before cannot open.
 
 ## Context
 

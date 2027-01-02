@@ -22,7 +22,7 @@ from email.message import EmailMessage
 MAIL = os.path.abspath(sys.argv[1])
 EARLIER = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
 LATER = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else None
-SERVE = pathlib.Path(__file__).resolve().parent.parent / "daemon/serve.blood"
+SERVE = pathlib.Path(__file__).resolve().parent.parent / "store/depth.blood"
 READS_ALL = re.search(r"const READS_ALL: bool = (\w+)", SERVE.read_text(encoding="utf-8")).group(1) == "true"
 
 

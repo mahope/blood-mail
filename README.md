@@ -153,7 +153,8 @@ the search says so. `date:` takes a day, a month, a year, words such as `yesterd
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
 A search looks through the subject, the names, the first 256 KB of the text, and the names of files. The rest of a longer text and the words in
-files are not searched yet. Words with letters such as æ, ø and å are found as they are written. On the command line, `--best` puts what has the
+files are left out, unless you choose to search everything in the settings, or with `build/mail search-all on`. That takes a file with all words beside
+the mail, about a quarter as large as the mail. It is made while you use the program, and `search-all off` removes it again. Words with letters such as æ, ø and å are found as they are written. On the command line, `--best` puts what has the
 words in the subject or in names before what has them in the text.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
@@ -395,7 +396,7 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   you say so), and whether the next message or the list comes after archiving and deleting.
 - **Writing:** how long a message can be taken back (5, 10, 20 or 30 seconds), whether `R` answers the sender or everybody, which account new mail is
   from, and whether it is sent with formatting.
-- **Search:** whether what you search for is remembered.
+- **Search:** whether what you search for is remembered, and whether long texts are searched to the end, with the words in files.
 - **Accounts:** what each may do, how it is with its server and "Sync now", and the forms to add one, give a new password, or remove it. An account that only reads is opened in its form, which
   asks first. Letting agents send from an account takes one more yes.
 - **Signatures and names:** the name, the signature, and what answers get, for each address you send from. "Change the text" opens a new message

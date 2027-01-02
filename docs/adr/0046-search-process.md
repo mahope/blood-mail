@@ -1,6 +1,6 @@
 # 46. The second index has a process of its own
 
-Date: 2026-12-30. Status: being tried. `daemon.READS_ALL` is `false` until it has been measured on Windows with a large mailbox.
+Date: 2026-12-30. Status: accepted, and off until the owner switches it on: see [ADR 30](0030-search-in-everything.md).
 
 ## Context
 
